@@ -281,6 +281,10 @@ class NseScannerOvernight(NseSectorOptions):
             elif late:
                 self._exit(leg, reason='next_day_no_ltp', opt=leg.get('current_mark') or leg['entry_price'])
 
+    def _charges(self, buy_value, sell_value):
+        """Round-trip charges of one position (subclasses override, e.g. for BSE options)."""
+        return estimate_charges(buy_value, sell_value)
+
     def close_all(self):
         """Manual stop: sell every open option (PAPER at the LTP; LIVE market orders, 3 attempts)."""
         self._running = False
@@ -321,7 +325,7 @@ class NseScannerOvernight(NseSectorOptions):
         else:
             px = fallback
         gross = (px - leg['entry_price']) * leg['qty']
-        fees = estimate_charges(leg['entry_price'] * leg['qty'], px * leg['qty'])
+        fees = self._charges(leg['entry_price'] * leg['qty'], px * leg['qty'])
         net = gross - fees
         now = datetime.now(IST)
         with self._legs_lock:

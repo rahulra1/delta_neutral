@@ -677,3 +677,108 @@ def get_stock_option_meta(symbol):
     today = datetime.now(IST).strftime('%Y-%m-%d')
     expiries = sorted({e for e, _, _ in d['contracts'] if e >= today})
     return {'lot_size': d['lot_size'], 'expiries': expiries, 'contracts': d['contracts']}
+
+
+# ── Index options (NIFTY / BANKNIFTY / SENSEX ...) ──
+
+INDEX_UNDERLYINGS = ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50', 'SENSEX', 'BANKEX')
+_index_opts = {'ts': 0, 'by_symbol': {}}
+
+
+def get_index_option_meta(symbol):
+    """F&O metadata of an index from Groww's public instruments master.
+
+    Returns {'expiries': ['YYYY-MM-DD', ...] (today and later, sorted),
+             'contracts': {(expiry, 'CE'|'PE', strike): (trading_symbol, lot_size)}}
+    or None if the index has no listed options. The lot size is per contract (it can differ by expiry)."""
+    import csv
+    _load_stock_options()                              # refreshes the cached instruments CSV when it is stale
+    with _stock_opts_lock:
+        if not _index_opts['by_symbol'] or time.time() - _index_opts['ts'] > _INSTRUMENTS_MAX_AGE:
+            out = {}
+            try:
+                with open(_INSTRUMENTS_CACHE, newline='') as f:
+                    for row in csv.DictReader(f):
+                        und = row.get('underlying_symbol') or ''
+                        if (und not in INDEX_UNDERLYINGS or row.get('segment') != 'FNO'
+                                or row.get('instrument_type') not in ('CE', 'PE')):
+                            continue
+                        try:
+                            strike = float(row['strike_price'])
+                            lot = int(float(row['lot_size']))
+                        except (TypeError, ValueError, KeyError):
+                            continue
+                        d = out.setdefault(und, {})
+                        d[(row['expiry_date'], row['instrument_type'], strike)] = (row['trading_symbol'], lot)
+            except OSError as e:
+                logger.warning(f"Groww instruments file unreadable: {e}")
+            if out:
+                _index_opts.update(ts=time.time(), by_symbol=out)
+    contracts = _index_opts['by_symbol'].get(symbol)
+    if not contracts:
+        return None
+    today = datetime.now(IST).strftime('%Y-%m-%d')
+    return {'expiries': sorted({e for e, _, _ in contracts if e >= today}), 'contracts': contracts}
+
+
+def get_index_ohlc(symbol):
+    """Today's {'open', 'high', 'low', 'close'} of an index (close = previous close while the session is on)."""
+    exchange = _get_exchange(symbol)
+    key = f'{exchange}_{symbol}'
+    for attempt in range(2):
+        try:
+            client = _get_client(force_refresh=(attempt > 0))
+            resp = client.get_ohlc(exchange_trading_symbols=(key,), segment='CASH')
+            return resp.get(key) or None
+        except Exception as e:
+            if attempt == 0 and _is_auth_error(e):
+                logger.warning(f"Groww token expired for get_index_ohlc({symbol}), re-authenticating...")
+                continue
+            logger.error(f"Groww get_index_ohlc error for {symbol}: {e}")
+            return None
+
+
+def get_option_quote(trading_symbol):
+    """Quote of one F&O contract, or None on failure:
+    {'ltp', 'volume' (traded today), 'last_trade_time' (epoch s), 'bid', 'ask', 'bid_qty', 'ask_qty'}.
+
+    `volume` tells whether the contract actually traded TODAY (the LTP of a contract that did not trade is just
+    yesterday's last price). `bid` / `ask` are the best resting prices from the order-book depth (None when that
+    side of the book is empty)."""
+    exchange = 'BSE' if any(trading_symbol.startswith(b) for b in _BSE_SYMBOLS) else 'NSE'
+
+    def best(levels):
+        for lv in levels or []:
+            try:
+                if float(lv.get('price') or 0) > 0 and float(lv.get('quantity') or 0) > 0:
+                    return float(lv['price']), float(lv['quantity'])
+            except (TypeError, ValueError, AttributeError):
+                continue
+        return None, None
+
+    for attempt in range(2):
+        try:
+            client = _get_client(force_refresh=(attempt > 0))
+            q = client.get_quote(exchange=exchange, segment='FNO', trading_symbol=trading_symbol) or {}
+            depth = q.get('depth') or {}
+            bid, bid_qty = best(depth.get('buy'))
+            ask, ask_qty = best(depth.get('sell'))
+            return {'ltp': float(q.get('last_price') or 0), 'volume': float(q.get('volume') or 0),
+                    'last_trade_time': q.get('last_trade_time'), 'bid': bid, 'ask': ask,
+                    'bid_qty': bid_qty, 'ask_qty': ask_qty}
+        except Exception as e:
+            if attempt == 0 and _is_auth_error(e):
+                logger.warning(f"Groww token expired for get_option_quote({trading_symbol}), re-authenticating...")
+                continue
+            logger.error(f"Groww get_option_quote error for {trading_symbol}: {e}")
+            return None
+
+
+def get_order_detail(groww_order_id):
+    """Full order detail: includes filled_quantity, remaining_quantity and average_fill_price."""
+    try:
+        client = _get_client()
+        return client.get_order_detail(groww_order_id=groww_order_id, segment='FNO')
+    except Exception as e:
+        logger.error(f"Groww get_order_detail error: {e}")
+        return {'error': str(e)}

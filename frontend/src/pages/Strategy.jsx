@@ -217,6 +217,10 @@ const STRATEGIES = [
     desc: 'At 15:15 takes the top Sector Scanner setup of each green/red sector (max 5, one per sector, F&O stocks only) and buys the ATM CALL (LONG) / PUT (SHORT) — expiry at least 15 days away, else next month. Sells everything at 09:17 the next trading day. No stop / target. Paper or LIVE (Groww).',
     features: ['15:15 entry → next-day 09:17 exit', 'Top 5 · one per sector', 'Expiry ≥ 15 days', 'Paper or Live (Groww)'],
     rec: '⏱ Overnight · NSE stock options · needs a Groww profile' },
+  { key: 'nse_btst', label: 'BTST Index Options', icon: '🌙📈', type: 'Options',
+    desc: 'Pick the index (SENSEX, NIFTY, BANKNIFTY ...). At 15:15 compares its price with the day\'s open: above the open buys the ITM CALL, otherwise the ITM PUT (strike = multiple of 500, default 5 lots, expiry at least 8 days away). Sells at 09:18 the next trading day. No stop / target. Paper or LIVE (Groww).',
+    features: ['15:15 entry → next-day 09:18 exit', 'Price vs day open → ITM CE / PE', 'Choose the index', 'Paper or Live (Groww)'],
+    rec: '⏱ Overnight · index options · needs a Groww profile' },
   { key: 'crypto_futures', label: 'Crypto Scanner Futures', icon: '🪙⚡', type: 'Futures',
     desc: 'Trades Delta Exchange perpetual futures picked by the Crypto Scanner: top LONG/SHORT setups (RS + 24h VWAP + volume) in the strongest green/red crypto sectors. You set the dollars per trade; lots = dollars ÷ (price × coins per lot). Stop at VWAP or a fixed %, target in R, time stop. Paper or LIVE.',
     features: ['Crypto Scanner pick', '$ per trade → lots', 'Stop / target / time stop', 'Paper or Live (Delta)'],
@@ -500,6 +504,45 @@ const NSE_SCANNER_OVERNIGHT_DETAILS = [
   ] },
   { heading: '4. What to expect', points: [
     'Backtest of these rules (Aug–Oct 2026, real NSE prices: entry = 15:00–15:30 average, exit = next-day opening trade): the raw profit came mostly from unreliable opening prints of thin stock options; with those removed and a 0.5% bid-ask spread per side the top-5-per-day version was about breakeven (−₹1.4k on 173 trades). Treat the paper run as a forward test.',
+  ] },
+];
+
+const NSE_BTST_FIELDS = [
+  { key: 'dry_run', label: 'Mode', type: 'select', options: [{value:true,label:'Paper (simulated fills)'},{value:false,label:'LIVE (real orders on Groww)'}], default: true, hint: 'LIVE places real Groww MARKET orders (NRML) with the selected Groww profile: BUY at 15:15, SELL at 09:18 next day' },
+  { key: 'instrument', label: 'Instrument', type: 'select', options: ['SENSEX', 'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'BANKEX', 'NIFTYNXT50'].map(v => ({ value: v, label: v })), default: 'SENSEX', hint: 'One index per run. Start another run for another index' },
+  { key: 'lots', label: 'Lots', type: 'number', default: 5, hint: 'Lot size comes from the Groww instruments list for the chosen expiry' },
+  { key: 'strike_step', label: 'ITM Strike Multiple', type: 'number', default: 500, hint: 'CALL = highest multiple at/below the price, PUT = lowest multiple at/above it. 500 is the backtested SENSEX rule; use 50/100 for NIFTY if 500 is too deep' },
+  { key: 'min_dte', label: 'Min Days to Expiry', type: 'number', default: 8, hint: 'Nearest listed expiry with at least this many calendar days left' },
+  { key: 'fallback', label: 'If the contract has not traded today', type: 'select', options: [{value:true,label:'Fall back to a contract that did (backtested)'},{value:false,label:'Skip the night'}], default: true, hint: 'Tries 500/1000/1500 deeper ITM on the same expiry, then the next two expiries. A contract counts only if its volume today is above 0' },
+  { key: 'limit_buffer_pct', label: 'Limit Order Buffer (%)', type: 'number', step: '0.05', default: 0, hint: 'LIVE: BUY limit = best bid, SELL limit = best ask. A buffer above 0 moves the limit towards the other side (BUY above the bid, SELL below the ask) and adds the same % again on every retry (BUY capped at 2%, SELL at 5%)' },
+  { key: 'max_premium', label: 'Max Premium per Trade (₹, 0 = no limit)', type: 'number', default: 0, hint: 'Skip the trade if lots × lot size × premium is above this' },
+  { key: 'trading_days', label: 'Entry Days', type: 'text', default: '0,1,2,3,4', hint: '0=Mon..4=Fri (the exit is always the next trading day)' },
+  { key: 'entry_hour', label: 'Entry Hour (24h IST)', type: 'number', default: 15 },
+  { key: 'entry_minute', label: 'Entry Minute', type: 'number', default: 15 },
+  { key: 'exit_hour', label: 'Exit Hour (next day)', type: 'number', default: 9 },
+  { key: 'exit_minute', label: 'Exit Minute (next day)', type: 'number', default: 18 },
+  { key: 'stt_rate', label: 'STT on Sell Premium', type: 'number', step: '0.0001', default: 0.001, hint: 'Used only for the estimated charges (0.001 = 0.1%)' },
+  { key: 'monitoring_interval', label: 'Price Check Interval (s)', type: 'number', default: 15 },
+  { key: 'run_immediately', label: 'Run Immediately (test)', type: 'select', options: [{value:false,label:'No — wait for 15:15'},{value:true,label:'Yes — evaluate & enter now once'}], default: false, hint: 'Testing: evaluates the rule and enters now, ignoring the time once' },
+];
+
+// Keep in sync with strategy/nse_btst.py.
+const NSE_BTST_DETAILS = [
+  { heading: '1. Entry (15:15 IST)', points: [
+    'Reads the chosen index price at 15:15 and its OPEN for the day. Price above the open → buy the ITM CALL. Otherwise (below or equal) → buy the ITM PUT.',
+    'ITM strike = a multiple of the strike step (500): CALL = the highest multiple at/below the price, PUT = the lowest multiple at/above it. Example: SENSEX 84,584 above its open → CALL 84,500; SENSEX 83,427 below its open → PUT 83,500.',
+    'Expiry = the nearest listed expiry with at least 8 calendar days left. Size = lots × the contract lot size. If the contract has not traded today (volume 0, so no real price) it falls back to the strike 500, 1000 or 1500 deeper ITM on the same expiry, then the same strike on the next two expiries (switch off to skip the night). If data is missing it retries until 15:25, then no trade that day.',
+    'Prices: this strategy trades PASSIVELY, at the opposite side of the book from a market order. Paper: BUY fills at the best BID, SELL at the best ASK, and the open position is marked at the ask. LIVE: LIMIT orders (NRML), never market orders: BUY at the best bid, SELL at the best ask (an option can show LTP 1000 with bid 915 / ask 935). Passive orders are not guaranteed to fill: paper assumes they do, so it is optimistic compared with LIVE.',
+    'LIVE fills: an order not filled in ~15 s is cancelled and re-placed at the current bid / ask (BUY every 20 s until 15:25, then no trade that night). A PARTIAL fill is kept: a BUY records only the filled quantity, a SELL books the sold part and keeps selling the rest. The recorded price is the average fill price from Groww.',
+  ] },
+  { heading: '2. Exit (09:18 next trading day)', points: [
+    'Sold at 09:18 on the next trading day (paper: at the best ask; LIVE: a LIMIT SELL at the best ask, re-placed every ~20 s at the current ask until the whole quantity is sold; if it never fills the position stays open, so watch it). No stop-loss or target, so an overnight gap can lose the whole premium. Weekends/holidays: sold at 09:18 on the next open day.',
+    'If the app was down at 09:18 the position is sold as soon as it is back during market hours. Realized P&L is after estimated Groww F&O charges.',
+  ] },
+  { heading: '3. Backtest of these rules (SENSEX, real Groww 1-minute prices)', points: [
+    'The backtest used last traded prices, so it does not include the bid-ask spread that paper and LIVE now pay (see slippage below). Dec 2024 – Dec 2026, 5 lots, 464 nights: net ₹13.0 lakh, win rate 50%, profit factor 1.37, max drawdown ₹2.35 lakh. Last 12 months: ₹7.4 lakh.',
+    'Very concentrated: without the best 10 nights the 2-year profit falls to ₹2.6 lakh, and the last 12 months are −₹2.3 lakh. Aug–Nov 2026 lost money. With 0.5% slippage per side the 2-year result is ₹9.1 lakh.',
+    'Only SENSEX with a 500-point strike step was backtested. NIFTY / BANKNIFTY and other steps have not been tested; run them in Paper first.',
   ] },
 ];
 
@@ -1279,6 +1322,82 @@ export default function Strategy() {
                     <div style={{ fontWeight: 700, fontSize: '.85rem', marginBottom: 8 }}>📋 Paper Trade Log</div>
                     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '.8rem' }}>
                       <thead><tr>{['Date', 'Time', 'Action', 'Option', 'Qty', 'Premium', 'Stock', 'Note', 'Net P&L'].map(h => <th key={h} scope="col" style={th}>{h}</th>)}</tr></thead>
+                      <tbody>{(s.trade_log || []).slice(-30).reverse().map((t, i) => (
+                        <tr key={i}>
+                          <td style={td}>{t.date}</td>
+                          <td style={td}>{(t.ts || '').slice(11, 16)}</td>
+                          <td style={td}><span className={`badge ${t.action === 'BUY' ? 'badge-green' : 'badge-red'}`}>{t.action}</span></td>
+                          <td style={{ ...td, fontWeight: 600 }}>{t.symbol}</td>
+                          <td style={td}>{t.qty}</td>
+                          <td style={td}>₹{(t.price || 0).toFixed(2)}</td>
+                          <td style={td}>{t.underlying} {t.stock_price ?? ''}</td>
+                          <td style={td}>{t.reason ? (reasons[t.reason] || t.reason) : '—'}</td>
+                          <td style={{ ...td, fontWeight: 700, color: col(t.pnl) }}>{t.pnl != null ? money(t.pnl) : '—'}</td>
+                        </tr>))}</tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            );
+          }} />
+      )}
+      {activeTab === 'nse_btst' && (
+        <StrategyTemplate title="BTST Index Options" icon="🌙📈" type="Options"
+          description="At 15:15 compares the chosen index with its day open: above → buys the ITM CALL, otherwise the ITM PUT (500-multiple strike, 5 lots, expiry ≥ 8 days). Sells at 09:18 the next trading day. Buys at the bid and sells at the ask: paper fills there, LIVE uses limit orders. Paper or LIVE — select a Groww profile." profiles={profiles}
+          configFields={NSE_BTST_FIELDS} details={NSE_BTST_DETAILS}
+          onStart={async (config) => {
+            const live = String(config.dry_run) === 'false';
+            if (live && !window.confirm(`Start LIVE trading on Groww?\n\nReal LIMIT orders (BUY at the best bid, SELL at the best ask, buffer ${config.limit_buffer_pct}%; they may not fill): BUY ${config.lots} lot(s) of the ${config.instrument} ITM CALL/PUT (${config.strike_step}-multiple strike, expiry ≥ ${config.min_dte} days) at ${config.entry_hour}:${String(config.entry_minute).padStart(2, '0')}, SELL at ${config.exit_hour}:${String(config.exit_minute).padStart(2, '0')} the next trading day. No stop-loss or target, so an overnight gap can lose the whole premium.`)) {
+              return { error: 'Cancelled — LIVE start not confirmed' };
+            }
+            const c = { ...config, mode: 'btst' };
+            if (typeof c.trading_days === 'string') c.trading_days = c.trading_days.split(',').map(d => parseInt(d.trim(), 10)).filter(n => !isNaN(n));
+            const { data } = await api.post('/nse-sector-options/start', c);
+            return data;
+          }}
+          onStop={async (sid) => { await api.post('/nse-sector-options/stop', { sid }); }}
+          statusEndpoint="/nse-sector-options/status" streamEndpoint="/nse-sector-options/stream"
+          renderStatus={(s) => {
+            const money = v => `${(v || 0) >= 0 ? '+' : '−'}₹${Math.abs(Math.round(v || 0)).toLocaleString('en-IN')}`;
+            const col = v => ((v || 0) >= 0 ? 'var(--green)' : 'var(--red)');
+            const th = { textAlign: 'left', padding: '4px 8px', color: 'var(--muted)', fontSize: '.68rem', borderBottom: '1px solid var(--border)' };
+            const td = { padding: '4px 8px' };
+            const reasons = { next_day_0917: 'Next-day exit', next_day_no_ltp: 'Next-day exit (last mark)', manual_stop: 'Manual' };
+            const live = s.mode === 'LIVE';
+            return (
+              <>
+                <div style={{ marginBottom: 8 }}><span className={live ? 'badge badge-red' : 'badge badge-yellow'}>{live ? '🔴 LIVE — real Groww orders' : '📝 PAPER'}</span>
+                  {s.params?.instrument && <span className="badge" style={{ marginLeft: 8 }}>{s.params.instrument}</span>}</div>
+                <div className="top-stats" style={{ gridTemplateColumns: 'repeat(4,1fr)', marginBottom: 12 }}>
+                  <div className="stat-card"><div className="label">Realized P&L (net)</div><div className="value" style={{ color: col(s.cumulative_pnl) }}>{money(s.cumulative_pnl)}</div><div className="sub">charges ₹{Math.round(s.total_charges || 0).toLocaleString('en-IN')}</div></div>
+                  <div className="stat-card"><div className="label">Total (incl. open)</div><div className="value" style={{ color: col(s.total_pnl) }}>{money(s.total_pnl)}</div></div>
+                  <div className="stat-card"><div className="label">Trades / days</div><div className="value">{s.total_trades || 0} / {s.days_traded || 0}</div></div>
+                  <div className="stat-card"><div className="label">Next</div><div className="value" style={{ fontSize: '.85rem' }}>{s.next_action || '—'}</div><div className="sub">{s.last_scan?.skipped?.length ? `last: ${s.last_scan.skipped[0]}` : (s.last_scan?.price ? `last check: ${s.last_scan.instrument} ${s.last_scan.price} vs open ${s.last_scan.open}` : '')}</div></div>
+                </div>
+                {s.legs && s.legs.length > 0 && (
+                  <div style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 8, padding: 12, marginBottom: 12 }}>
+                    <div style={{ fontWeight: 700, fontSize: '.85rem', marginBottom: 8 }}>🌙 Open Overnight Position ({s.legs.length})</div>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '.8rem' }}>
+                      <thead><tr>{['Option', 'Qty', 'Buy', 'LTP', 'P&L', 'Index @ entry', 'Index now', 'Bought'].map(h => <th key={h} scope="col" style={th}>{h}</th>)}</tr></thead>
+                      <tbody>{s.legs.map((l, i) => (
+                        <tr key={i}>
+                          <td style={{ ...td, fontWeight: 700 }}>{l.symbol}<div style={{ fontSize: '.66rem', color: 'var(--muted)', fontWeight: 400 }}>{l.type === 'call' ? 'ITM CALL' : 'ITM PUT'} · open {l.day_open} · exp {l.expiry}</div></td>
+                          <td style={td}>{l.qty}</td>
+                          <td style={td}>₹{(l.entry_price || 0).toFixed(2)}</td>
+                          <td style={{ ...td, fontWeight: 600 }}>₹{(l.current_mark || 0).toFixed(2)}</td>
+                          <td style={{ ...td, fontWeight: 700, color: col(l.current_pnl) }}>{money(l.current_pnl)}</td>
+                          <td style={td}>{l.stock_entry}</td>
+                          <td style={{ ...td, fontWeight: 600 }}>{l.stock_mark}</td>
+                          <td style={td}>{(l.opened_at || '').slice(0, 16).replace('T', ' ')}</td>
+                        </tr>))}</tbody>
+                    </table>
+                  </div>
+                )}
+                {(s.trade_log || []).length > 0 && (
+                  <div style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 8, padding: 12 }}>
+                    <div style={{ fontWeight: 700, fontSize: '.85rem', marginBottom: 8 }}>📋 Trade Log</div>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '.8rem' }}>
+                      <thead><tr>{['Date', 'Time', 'Action', 'Option', 'Qty', 'Premium', 'Index', 'Note', 'Net P&L'].map(h => <th key={h} scope="col" style={th}>{h}</th>)}</tr></thead>
                       <tbody>{(s.trade_log || []).slice(-30).reverse().map((t, i) => (
                         <tr key={i}>
                           <td style={td}>{t.date}</td>

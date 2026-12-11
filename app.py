@@ -5594,6 +5594,22 @@ def _build_sector_options(params, resume=False):
     days = params.get('trading_days', [0, 1, 2, 3, 4])
     if isinstance(days, str):
         days = [int(d) for d in days.replace('[', '').replace(']', '').split(',') if d.strip()]
+    if params.get('mode') == 'btst':
+        # BTST index options (15:15 -> next day 09:18): same registry / routes / resume path, different class
+        from strategy.nse_btst import NseBtst
+        return NseBtst(
+            instrument=params.get('instrument', 'SENSEX'), lots=int(params.get('lots', 5)),
+            strike_step=float(params.get('strike_step', 500)), min_dte=int(params.get('min_dte', 8)),
+            max_premium=float(params.get('max_premium', 0) or 0),
+            entry_hour=int(params.get('entry_hour', 15)), entry_minute=int(params.get('entry_minute', 15)),
+            exit_hour=int(params.get('exit_hour', 9)), exit_minute=int(params.get('exit_minute', 18)),
+            trading_days=days, monitor_interval=int(params.get('monitoring_interval', 15)),
+            run_immediately=False if resume else _as_bool(params.get('run_immediately', False)),
+            dry_run=_as_bool(params.get('dry_run', True)),
+            stt_rate=float(params.get('stt_rate', 0.001)),
+            fallback=_as_bool(params.get('fallback', True)),
+            limit_buffer_pct=float(params.get('limit_buffer_pct', 0)),
+        )
     if params.get('mode') == 'overnight':
         # Scanner Overnight Options: same registry / routes / resume path, different class
         from strategy.nse_scanner_overnight import NseScannerOvernight
@@ -5679,7 +5695,13 @@ def nse_sector_options_start():
     params = dict(request.json or {})
     profile_id = params.pop('profile_id', None)
     overnight = params.get('mode') == 'overnight'
-    # Both NSE Sector Options and Scanner Overnight Options run PAPER (default) or LIVE (Groww)
+    btst = params.get('mode') == 'btst'
+    if btst:
+        from strategy.nse_btst import INSTRUMENTS
+        params['instrument'] = str(params.get('instrument', 'SENSEX')).upper()
+        if params['instrument'] not in INSTRUMENTS:
+            return jsonify(error=f"instrument must be one of {', '.join(INSTRUMENTS)}"), 400
+    # NSE Sector Options, Scanner Overnight Options and BTST all run PAPER (default) or LIVE (Groww)
     params['dry_run'] = _as_bool(params.get('dry_run', True))
     for k in ('day_tp', 'day_sl'):
         try:
@@ -5697,7 +5719,10 @@ def nse_sector_options_start():
     entry = {'thread': None, 'strategy': None, 'log_queue': queue.Queue(maxsize=500), 'log_history': [],
              'running': True, 'params': params, 'user_id': current_user_id(), 'profile_id': profile_id}
     nse_sector_options_strategies[sid] = entry
-    if overnight:
+    if btst:
+        name = (f"BTST {params['instrument']} (15:15 -> 09:18, ITM {params.get('strike_step', 500)}-multiple CE/PE, "
+                f"expiry >= {params.get('min_dte', 8)}d, {params.get('lots', 5)} lots, {mode})")
+    elif overnight:
         name = (f"Scanner Overnight Options (15:15 -> 09:17, top {params.get('max_trades', 5)} by sector, "
                 f"expiry >= {params.get('min_dte', 15)}d, {params.get('lots', 1)} lot, {mode})")
     else:
