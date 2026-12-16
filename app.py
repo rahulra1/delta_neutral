@@ -2656,6 +2656,24 @@ def dashboard_live_pnl():
                             total_live_pnl += pnl
                             active_pnls.append({'sid': sid, 'name': 'Crypto Scanner Futures', 'pnl': pnl})
 
+                    # One-shot Option Chain / Strategy Builder deploys (StrategyMonitor)
+                    for sid, e in active_monitors.items():
+                        if e.get('user_id') != uid:
+                            continue
+                        mon = e.get('monitor')
+                        if not mon or not mon.running:
+                            continue
+                        pnl = round(mon.current_pnl, 4)
+                        total_live_pnl += pnl
+                        nm = (all_tracked.get(sid) or {}).get('name') or 'Strategy Builder'
+                        active_pnls.append({'sid': sid, 'name': nm, 'pnl': pnl})
+
+                # Recurring Strategy Builder (priced outside the lock, per-strategy broker)
+                for sid, (pnl, _cum) in _builder_live_pnls(uid).items():
+                    total_live_pnl += pnl
+                    nm = (all_tracked.get(sid) or {}).get('name') or 'Strategy Builder (Recurring)'
+                    active_pnls.append({'sid': sid, 'name': nm, 'pnl': pnl})
+
                 for rs in registry.get_running(uid):
                     pnl = round(rs.current_pnl, 4)
                     total_live_pnl += pnl
