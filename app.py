@@ -1944,6 +1944,30 @@ def _resume_once():
         except Exception as e:
             logger.error(f"Proxy PCR sampler failed to start: {e}")
 
+def _builder_live_pnls(uid=None):
+    """sid -> (total_pnl, cumulative_pnl) for running recurring Strategy Builder strategies,
+    priced against each strategy's own broker (request threads default to testnet)."""
+    out = {}
+    for sid, e in list(builder_scheduler_strategies.items()):
+        s = e.get('strategy')
+        if not s or not e.get('running') or (uid is not None and e.get('user_id') != uid):
+            continue
+        try:
+            from config import set_thread_credentials, set_thread_broker
+            if getattr(s, '_api_key', None):
+                set_thread_credentials(s._api_key, s._api_secret, getattr(s, '_broker', None))
+            elif getattr(s, '_broker', None):
+                set_thread_broker(s._broker)
+        except Exception:
+            pass
+        try:
+            st = s.status()
+            out[sid] = (round(st.get('total_pnl', 0), 2), round(st.get('cumulative_pnl', 0), 2))
+        except Exception:
+            pass
+    return out
+
+
 def track_strategy(sid, source, name, user_id, details=None):
     """Register a strategy in the unified tracker."""
     with _state_lock:
@@ -2721,6 +2745,7 @@ def api_dashboard():
         pass
 
     # Inject live PnL for running strategies into trade list
+    _builder_pnls = _builder_live_pnls(uid)
     with _state_lock:
         for t in trades:
             sid = t.get('sid')
@@ -2823,6 +2848,8 @@ def api_dashboard():
                     s = crypto_futures_strategies[sid]['strategy']
                     t['pnl'] = round(s.pnl, 2)
                     t['cumulative_pnl'] = round(s.cumulative_pnl, 2)
+                elif sid in _builder_pnls:
+                    t['pnl'], t['cumulative_pnl'] = _builder_pnls[sid]
                 # Check unified tracker
                 rs = registry.get(sid)
                 if rs and rs.running:
@@ -4491,6 +4518,7 @@ def api_pnl_series():
     completed.sort(key=lambda t: t.get('ended_at') or t.get('started_at', ''))
 
     # Inject live P&L into running strategies
+    _builder_pnls = _builder_live_pnls(uid)
     with _state_lock:
         for t in trades:
             if t.get('status') != 'running':
@@ -4532,6 +4560,8 @@ def api_pnl_series():
                 t['pnl'] = round(nse_sector_options_strategies[sid]['strategy'].pnl, 2)
             elif sid in crypto_futures_strategies and crypto_futures_strategies[sid].get('strategy'):
                 t['pnl'] = round(crypto_futures_strategies[sid]['strategy'].pnl, 2)
+            elif sid in _builder_pnls:
+                t['pnl'] = _builder_pnls[sid][0]
 
     # Apply date filters
     if since:
