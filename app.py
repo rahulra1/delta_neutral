@@ -172,12 +172,20 @@ def _resume_db_strategies():
                 pass
             continue
 
-        if source in ('Option Chain', 'Strategy Builder') and max_profit > 0 and max_loss > 0:
+        _lsl = float((details or {}).get('leg_sl_pct') or 0) if isinstance(details, dict) else 0
+        _ltp = float((details or {}).get('leg_tp_pct') or 0) if isinstance(details, dict) else 0
+        _leg_lim = _lsl > 0 or _ltp > 0 or any(
+            float(l.get('sl_pct') or 0) > 0 or float(l.get('tp_pct') or 0) > 0 for l in legs)
+        if source in ('Option Chain', 'Strategy Builder') and ((max_profit > 0 and max_loss > 0) or
+                                                                (source == 'Option Chain' and (max_profit > 0 or max_loss > 0 or _leg_lim))):
             # NSE/BSE Strategy Builder legs are Groww trading symbols: price/close via Groww.
             _gw = source == 'Strategy Builder' and asset not in ('BTC', 'ETH')
             mon = StrategyMonitor(
                 legs=legs, max_profit=max_profit, max_loss=max_loss,
                 asset=asset, lot_size=lot_size, broker='groww' if _gw else None,
+                leg_sl_pct=_lsl, leg_tp_pct=_ltp,
+                realized_pnl=float((details or {}).get('realized_pnl') or 0) if isinstance(details, dict) else 0,
+                on_leg_closed=_make_leg_closed_cb(sid),
             )
             mon.current_pnl = d['pnl'] or 0
             mon.user_id = user_id
@@ -8327,6 +8335,20 @@ def api_option_replay_day():
         return _replay_error(e)
 
 
+def _make_leg_closed_cb(sid):
+    """Persist a per-leg SL/TP exit: drop the leg from the saved open legs and keep the realized P&L,
+    so a restart resumes only the legs that are still open."""
+    def cb(mon, leg, reason, leg_pnl):
+        with _state_lock:
+            tr = all_tracked.get(sid)
+            det = dict(tr.get('details', {})) if tr else {}
+        det['legs'] = [{k: v for k, v in l.items()} for l in mon.legs]
+        det['realized_pnl'] = round(mon.realized_pnl, 4)
+        det['closed_legs'] = list(mon.closed_legs)
+        update_tracked(sid, legs=det['legs'], details=det, pnl=round(mon.current_pnl, 2))
+    return cb
+
+
 @app.route('/api/place-legs', methods=['POST'])
 @login_required
 @credits_required('place_legs')
@@ -8341,8 +8363,18 @@ def api_place_legs():
     set_thread_credentials(api_key, api_secret, broker)
 
     legs = data.get('legs', [])
-    max_profit = float(data.get('max_profit', 0))
-    max_loss = float(data.get('max_loss', 0))
+    max_profit = float(data.get('max_profit', 0) or 0)
+    max_loss = float(data.get('max_loss', 0) or 0)
+    # Risk like the Strategy Builder: whole-trade TP/SL as an amount or as % of the net premium,
+    # plus per-leg SL/TP as % of each leg's entry premium (default for all legs, per-leg override).
+    risk_in = data.get('risk') or {}
+    risk_mode = risk_in.get('mode', 'amount')
+    trade_tp_pct = float(risk_in.get('target_pct') or 0)
+    trade_sl_pct = float(risk_in.get('sl_pct') or 0)
+    leg_sl_pct = float(risk_in.get('leg_sl_pct') or 0)
+    leg_tp_pct = float(risk_in.get('leg_tp_pct') or 0)
+    if min(trade_tp_pct, trade_sl_pct, leg_sl_pct, leg_tp_pct) < 0:
+        return jsonify(error='TP / SL values cannot be negative'), 400
 
     results = []
     placed_legs = []
@@ -8356,6 +8388,7 @@ def api_place_legs():
                 'type': leg.get('type', ''), 'strike': leg.get('strike', ''),
                 'side': leg['side'], 'size': int(leg['size']),
                 'entry_price': float(leg.get('mark', 0)),
+                'sl_pct': leg.get('sl_pct'), 'tp_pct': leg.get('tp_pct'),
             })
             position_tracker.open(current_user_id(), leg['product_id'], leg['symbol'],
                 type=leg.get('type', ''), strike=leg.get('strike', ''),
@@ -8366,10 +8399,17 @@ def api_place_legs():
     # Always track the strategy
     asset = data.get('asset', 'BTC')
     sid = str(uuid.uuid4())[:8]
+    if placed_legs and risk_mode == 'pct':
+        from strategy.builder_common import premium_targets
+        from config import get_contract_value as _gcv
+        _net, max_profit, max_loss = premium_targets(placed_legs, _gcv(asset), trade_tp_pct, trade_sl_pct)
     if placed_legs:
         leg_names = ', '.join(l['symbol'] for l in placed_legs[:3])
         track_strategy(sid, 'Option Chain', f"{asset} {leg_names}", current_user_id(),
-                       details={'legs': placed_legs, 'max_profit': max_profit, 'max_loss': max_loss, 'asset': asset, 'profile_id': data.get('profile_id')})
+                       details={'legs': placed_legs, 'max_profit': max_profit, 'max_loss': max_loss, 'asset': asset,
+                                'profile_id': data.get('profile_id'), 'leg_sl_pct': leg_sl_pct,
+                                'leg_tp_pct': leg_tp_pct, 'realized_pnl': 0.0,
+                                'risk': {'mode': risk_mode, 'target_pct': trade_tp_pct, 'sl_pct': trade_sl_pct}})
         record_start(sid, {
             'asset': asset, 'source': 'Option Chain',
             'legs': len(placed_legs), 'max_profit': max_profit, 'max_loss': max_loss,
@@ -8378,14 +8418,18 @@ def api_place_legs():
             'leg_details': ', '.join(f"{l['side'].upper()} {l.get('type','')} {l.get('strike','')}" for l in placed_legs[:4]),
         }, user_id=current_user_id())
 
-    # Start monitor if targets are set and all orders succeeded
+    # Start monitor if ANY trade-level or per-leg TP/SL is set and all orders succeeded
+    has_leg_limits = leg_sl_pct > 0 or leg_tp_pct > 0 or any(
+        float(l.get('sl_pct') or 0) > 0 or float(l.get('tp_pct') or 0) > 0 for l in placed_legs)
     monitor_id = None
-    if max_profit > 0 and max_loss > 0 and placed_legs and all(r['success'] for r in results):
+    if (max_profit > 0 or max_loss > 0 or has_leg_limits) and placed_legs and all(r['success'] for r in results):
         from strategy.monitor import StrategyMonitor
         from config import get_contract_value
         mon = StrategyMonitor(
             legs=placed_legs, max_profit=max_profit, max_loss=max_loss,
             asset=asset, lot_size=get_contract_value(asset),
+            leg_sl_pct=leg_sl_pct, leg_tp_pct=leg_tp_pct,
+            on_leg_closed=_make_leg_closed_cb(sid),
         )
         mon.user_id = current_user_id()
         mon.sid = sid
@@ -8394,7 +8438,7 @@ def api_place_legs():
         active_monitors[monitor_id] = {'monitor': mon, 'user_id': current_user_id(), 'profile_id': data.get('profile_id')}
         mon.on_complete = lambda pnl, reason: (update_tracked(sid, status='completed', pnl=round(pnl, 2)), record_end(sid, pnl, 0))
         mon.start()
-    elif placed_legs and not (max_profit > 0 and max_loss > 0):
+    elif placed_legs and not (max_profit > 0 or max_loss > 0 or has_leg_limits):
         # No monitor — mark as completed immediately (manual trade)
         update_tracked(sid, status='open (no monitor)')
 

@@ -18,8 +18,11 @@ export default function OptionChain() {
   const [chain, setChain] = useState([]);
   const [spot, setSpot] = useState(0);
   const [legs, setLegs] = useState([]);
-  const [maxProfit, setMaxProfit] = useState(0);
-  const [maxLoss, setMaxLoss] = useState(0);
+  // Risk (same idea as Strategy Builder): whole-trade TP/SL as an amount or % of net premium,
+  // plus per-leg SL/TP as % of each leg's entry premium. 0 = off. No entry/exit times: the trade
+  // is placed from the chain right now and watched until a TP/SL closes it.
+  const [risk, setRisk] = useState({ mode: 'amount', tp: 0, sl: 0, legSl: 0, legTp: 0 });
+  const setR = (k, v) => setRisk(p => ({ ...p, [k]: Math.max(0, +v || 0) }));
   const [monitorId, setMonitorId] = useState(null);
   const [monitorData, setMonitorData] = useState(null);
   const [openPositions, setOpenPositions] = useState([]);
@@ -86,21 +89,25 @@ export default function OptionChain() {
 
   const toggleSide = i => setLegs(prev => prev.map((l, j) => j === i ? { ...l, side: l.side === 'buy' ? 'sell' : 'buy' } : l));
   const removeLeg = i => setLegs(prev => prev.filter((_, j) => j !== i));
+  const updateLegRisk = (i, k, v) => setLegs(prev => prev.map((l, j) => j === i ? { ...l, [k]: v === '' ? null : Math.max(0, +v || 0) } : l));
   const updateSize = (i, v) => setLegs(prev => prev.map((l, j) => j === i ? { ...l, size: Math.max(1, v) } : l));
 
   const netCredit = legs.reduce((s, l) => s + l.mark * l.size * lot * (l.side === 'sell' ? 1 : -1), 0);
 
   const execute = () => {
+    const pct = risk.mode === 'pct';
     api.post('/place-legs', {
-      legs: legs.map(l => ({ product_id: l.product_id, symbol: l.symbol, size: l.size, side: l.side, type: l.type, strike: l.strike, mark: l.mark })),
-      max_profit: maxProfit, max_loss: maxLoss, asset, profile_id: profileId
+      legs: legs.map(l => ({ product_id: l.product_id, symbol: l.symbol, size: l.size, side: l.side, type: l.type, strike: l.strike, mark: l.mark, sl_pct: l.sl_pct ?? null, tp_pct: l.tp_pct ?? null })),
+      max_profit: pct ? 0 : risk.tp, max_loss: pct ? 0 : risk.sl,
+      risk: { mode: risk.mode, target_pct: pct ? risk.tp : 0, sl_pct: pct ? risk.sl : 0, leg_sl_pct: risk.legSl, leg_tp_pct: risk.legTp },
+      asset, profile_id: profileId
     }).then(r => {
       if (r.data.monitor_id) setMonitorId(r.data.monitor_id);
       const ok = (r.data.results || []).filter(x => x.success).length;
       alert(`${ok} order(s) placed`);
       if (ok === legs.length) setLegs([]);
       loadPositions();
-    });
+    }).catch(e => alert(e.response?.data?.error || 'Order failed'));
   };
 
   const f2 = v => typeof v === 'number' ? v.toFixed(2) : '—';
@@ -151,8 +158,14 @@ export default function OptionChain() {
               <button className="at-btn outline" onClick={() => setLegs([])}>Clear</button>
               <div style={{ flex: 1 }} />
               <div className="at-bottom-controls">
-                <label>TP {sym}<input type="number" value={maxProfit} onChange={e => setMaxProfit(+e.target.value)} /></label>
-                <label>SL {sym}<input type="number" value={maxLoss} onChange={e => setMaxLoss(+e.target.value)} /></label>
+                <select value={risk.mode} onChange={e => setRisk(p => ({ ...p, mode: e.target.value }))} title="Trade TP/SL unit" style={{ fontSize: 11 }}>
+                  <option value="amount">Trade {sym}</option>
+                  <option value="pct">Trade % of premium</option>
+                </select>
+                <label title="Close the whole trade in profit at this level (0 = off)">TP {risk.mode === 'pct' ? '%' : sym}<input type="number" min={0} value={risk.tp} onChange={e => setR('tp', e.target.value)} /></label>
+                <label title="Close the whole trade in loss at this level (0 = off)">SL {risk.mode === 'pct' ? '%' : sym}<input type="number" min={0} value={risk.sl} onChange={e => setR('sl', e.target.value)} /></label>
+                <label title="Per-leg stop loss, % of that leg's entry premium (0 = off). Override per leg in the Risk tab.">Leg SL %<input type="number" min={0} value={risk.legSl} onChange={e => setR('legSl', e.target.value)} /></label>
+                <label title="Per-leg take profit, % of that leg's entry premium (0 = off)">Leg TP %<input type="number" min={0} value={risk.legTp} onChange={e => setR('legTp', e.target.value)} /></label>
               </div>
               <button className="at-btn green" onClick={execute} disabled={!legs.length}>
                 Live Trade ▾
@@ -178,6 +191,7 @@ export default function OptionChain() {
         <div className="at-tabs">
           <span className={rightTab === 'payoff' ? 'active' : ''} onClick={() => setRightTab('payoff')}>Payoff</span>
           <span className={rightTab === 'greeks' ? 'active' : ''} onClick={() => setRightTab('greeks')}>Greeks</span>
+          <span className={rightTab === 'risk' ? 'active' : ''} onClick={() => setRightTab('risk')}>Risk</span>
         </div>
 
         <div className="at-right-body">
@@ -192,6 +206,11 @@ export default function OptionChain() {
                   <span>{monitorData.running ? '🟢' : '⚫'}</span>
                 </div>
               )}
+              {monitorData && (monitorData.closed_legs || []).length > 0 && (
+                <div style={{ fontSize: 11, padding: '4px 8px', color: 'var(--muted)' }}>
+                  Closed legs: {monitorData.closed_legs.map(c => `${c.symbol} ${c.reason === 'leg_sl' ? 'SL' : 'TP'} ${sym}${c.pnl}`).join(' · ')}
+                </div>
+              )}
             </>
           )}
 
@@ -200,6 +219,33 @@ export default function OptionChain() {
               <div style={{ fontSize: 48, marginBottom: 12 }}>📊</div>
               <div style={{ fontWeight: 600, marginBottom: 4 }}>Select options from the chain</div>
               <div style={{ fontSize: 11 }}>Use B (Buy) and S (Sell) buttons on hover</div>
+            </div>
+          )}
+
+          {rightTab === 'risk' && (
+            <div style={{ padding: 4 }}>
+              {legs.length > 0 ? (
+                <>
+                  <table className="at-greeks-table">
+                    <thead><tr>{['Leg', 'Side', 'Entry', 'SL %', 'TP %'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+                    <tbody>
+                      {legs.map((l, i) => (
+                        <tr key={l.symbol}>
+                          <td>{l.type.toUpperCase()} {Number(l.strike).toLocaleString()}</td>
+                          <td style={{ color: l.side === 'buy' ? 'var(--green)' : 'var(--red)', fontWeight: 700 }}>{l.side.toUpperCase()}</td>
+                          <td>{sym}{f2(l.mark)}</td>
+                          <td><input type="number" min={0} placeholder={String(risk.legSl || 'off')} value={l.sl_pct ?? ''} onChange={e => updateLegRisk(i, 'sl_pct', e.target.value)} style={{ width: 54, padding: '2px 4px', border: '1px solid var(--border)', borderRadius: 3, textAlign: 'center', fontSize: 11 }} /></td>
+                          <td><input type="number" min={0} placeholder={String(risk.legTp || 'off')} value={l.tp_pct ?? ''} onChange={e => updateLegRisk(i, 'tp_pct', e.target.value)} style={{ width: 54, padding: '2px 4px', border: '1px solid var(--border)', borderRadius: 3, textAlign: 'center', fontSize: 11 }} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div style={{ fontSize: 11, color: 'var(--muted)', padding: '8px 4px' }}>
+                    Leg SL / TP are % of that leg's entry premium. A SELL leg hits SL when its price rises by that %, a BUY leg when it falls. A leg that hits its SL/TP closes alone and the rest keep running. Blank = use the Leg SL % / Leg TP % default from the bottom bar (0 = off).
+                    {' '}Trade TP/SL ({risk.mode === 'pct' ? '% of net premium' : sym}) closes everything.
+                  </div>
+                </>
+              ) : <div className="at-empty">No legs selected</div>}
             </div>
           )}
 
