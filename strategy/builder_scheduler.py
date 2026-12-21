@@ -3,11 +3,14 @@
 The one-shot builder deploy places legs once, immediately. This scheduler instead
 RUNS the same builder config on a repeating schedule:
 
-  - only on the configured weekdays (execution.days: int list, Mon=0..Sun=6),
+  - only on the configured weekdays (execution.days: int list, Mon=0..Sun=6).
+    No days selected (empty list) = every day (Mon-Fri for NSE/BSE, all 7 for crypto),
   - at the configured entry time (execution.square_off is the exit time; entry
     time comes from the first time-based entry condition, else 09:20 IST),
-  - optionally only when within `days_before_expiry_entry` days of the resolved
-    expiry,
+  - optionally only on the day that is EXACTLY `days_before_expiry_entry` days before
+    the resolved expiry (0 = expiry day only). Blank = no expiry-day filter.
+    For NSE/BSE the count is in trading days (Sat/Sun skipped), for crypto calendar days.
+    When both weekdays and days-before-expiry are set, a day must satisfy both,
   - each entry's position is handed to a StrategyMonitor for TP/SL, and is also
     force-closed at the square-off time or when within `days_before_expiry_exit`
     days of expiry.
@@ -57,9 +60,13 @@ class BuilderScheduler:
         self.expiry_key = self.config.get('expiry', 'weekly')
 
         execu = self.config.get('execution', {}) or {}
-        self.days = execu.get('days', [0, 1, 2, 3, 4])
-        if not isinstance(self.days, list):
-            self.days = [0, 1, 2, 3, 4]
+        days = execu.get('days', [0, 1, 2, 3, 4])
+        if not isinstance(days, list):
+            days = [0, 1, 2, 3, 4]
+        days = sorted({int(d) for d in days if str(d).lstrip('-').isdigit() and 0 <= int(d) <= 6})
+        # No weekday selected = run on every day the market trades.
+        self.days_all = not days
+        self.days = days or (list(range(7)) if self._is_crypto(asset) else [0, 1, 2, 3, 4])
         self.lots_per_leg = int(execu.get('lots', 1) or 1)
         self.exit_hour, self.exit_minute = _parse_hhmm(execu.get('square_off', '15:15'), 15, 15)
         self.days_before_entry = self._opt_int(execu.get('days_before_expiry_entry'))
@@ -95,6 +102,10 @@ class BuilderScheduler:
         self._log_queue = None
         self._log_history = None
         self._api_key = self._api_secret = self._broker = None
+
+    @staticmethod
+    def _is_crypto(asset):
+        return str(asset or '').upper() in ('BTC', 'ETH')
 
     @staticmethod
     def _opt_int(v):
@@ -149,13 +160,15 @@ class BuilderScheduler:
         if not self._broker:
             self._broker = getattr(_thread_local, 'broker', '')
         days_str = ','.join(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d]
-                            for d in self.days)
+                            for d in self.days) + (' (all - none selected)' if self.days_all else '')
         self._print(f"[Builder Sched] {self.asset} | {len(self.legs_cfg)} legs | "
                     f"expiry={self.expiry_key} | days={days_str} | "
                     f"entry {self.entry_hour}:{self.entry_minute:02d} / "
                     f"exit {self.exit_hour}:{self.exit_minute:02d} IST | broker={self._broker or '(default)'}")
         if self.days_before_entry is not None:
-            self._print(f"[Builder Sched] Enter only within {self.days_before_entry}d of expiry")
+            self._print(f"[Builder Sched] Enter only when exactly {self.days_before_entry} "
+                        f"{'calendar' if self._is_crypto(self.asset) else 'trading'} day(s) to expiry"
+                        f"{' (expiry day)' if self.days_before_entry == 0 else ''}")
         if self.days_before_exit is not None:
             self._print(f"[Builder Sched] Force exit within {self.days_before_exit}d of expiry")
         # Persist a fresh row at startup so the DB reflects a running strategy
@@ -267,11 +280,12 @@ class BuilderScheduler:
             self._print("[Builder Sched] Could not resolve expiry — skipping")
             return
 
-        # Days-before-expiry ENTRY gate.
+        # Days-before-expiry ENTRY gate: enter ONLY on the day exactly N days before expiry.
         if self.days_before_entry is not None:
             dte = self._days_to_expiry(expiry)
-            if dte is None or dte > self.days_before_entry:
-                self._print(f"[Builder Sched] {dte}d to expiry > {self.days_before_entry} — not entering")
+            if dte is None or dte != self.days_before_entry:
+                self._print(f"[Builder Sched] {dte}d to expiry {expiry} (need exactly "
+                            f"{self.days_before_entry}) — not entering today")
                 return
 
         chain, spot, _ = get_option_chain_full(expiry, self.asset)
@@ -486,12 +500,22 @@ class BuilderScheduler:
                     f"PnL ${pnl:+.2f} | Cum ${self.cumulative_pnl:+.2f}")
         self._persist_state()
 
-    def _days_to_expiry(self, expiry):
+    def _days_to_expiry(self, expiry, today=None):
+        """Days from today to expiry: calendar days for crypto, trading days (Sat/Sun skipped)
+        for NSE/BSE, so '1 day before' a Monday expiry is the Friday. 0 = expiry day."""
         try:
             exp = datetime.strptime(expiry, '%d-%m-%Y').date()
         except (ValueError, TypeError):
             return None
-        return (exp - datetime.now(IST).date()).days
+        today = today or datetime.now(IST).date()
+        if self._is_crypto(self.asset) or exp <= today:
+            return (exp - today).days
+        n, d = 0, today
+        while d < exp:
+            d += timedelta(days=1)
+            if d.weekday() < 5:
+                n += 1
+        return n
 
     # ── timing ──────────────────────────────────────────────────────────
 

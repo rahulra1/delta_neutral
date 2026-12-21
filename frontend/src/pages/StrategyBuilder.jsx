@@ -267,9 +267,9 @@ export default function StrategyBuilder() {
                     return <button key={d} type="button" onClick={() => setExec(p => ({ ...p, days: on ? p.days.filter(x => x !== d) : [...p.days, d].sort((a, b) => a - b) }))} style={{ padding: '5px 9px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 11, fontWeight: 700, cursor: 'pointer', background: on ? 'var(--accent)' : 'var(--card)', color: on ? '#fff' : 'var(--muted)' }}>{lbl}</button>;
                   })}
                 </div>
-                <span className="hint">Weekdays the strategy may enter (recurring mode)</span>
+                <span className="hint">Weekdays the strategy may enter (recurring mode). None selected = every trading day</span>
               </div>
-              <div className="sb-field"><label>Days Before Expiry to Enter</label><input type="number" value={exec.daysBeforeExpiryEntry} onChange={e => setExec(p => ({ ...p, daysBeforeExpiryEntry: e.target.value }))} placeholder="blank = any day" /><span className="hint">Enter only when ≤ this many days to expiry</span></div>
+              <div className="sb-field"><label>Days Before Expiry to Enter</label><input type="number" value={exec.daysBeforeExpiryEntry} onChange={e => setExec(p => ({ ...p, daysBeforeExpiryEntry: e.target.value }))} min={0} placeholder="blank = any day" /><span className="hint">Enter ONLY on the day exactly this many days before expiry (0 = expiry day; trading days for NSE/BSE, calendar days for crypto). Blank = no expiry filter, the selected days decide.</span></div>
             </div>
           </div>
 
@@ -338,7 +338,8 @@ export default function StrategyBuilder() {
             {[['Type', legs.every(l => l.side === 'sell') ? 'Credit' : legs.every(l => l.side === 'buy') ? 'Debit' : 'Mixed'],
               ['Underlying', asset], ['Legs', legs.length],
               ['Expiry', expiry + (resolvedExpiry ? ` (${resolvedExpiry})` : '')],
-              ['Start Days', (exec.days || []).length ? exec.days.map(d => DAY_LABELS[d]).join(', ') : '—'],
+              ['Start Days', (exec.days || []).length ? exec.days.map(d => DAY_LABELS[d]).join(', ') : 'Every day'],
+              ['Days to Expiry (entry)', exec.daysBeforeExpiryEntry === '' ? 'Any' : `Exactly ${exec.daysBeforeExpiryEntry}${+exec.daysBeforeExpiryEntry === 0 ? ' (expiry day)' : ''}`],
               ['Entry', entry.map(c => c.type).join(', ') || '—'],
               ['Exit', exit.map(c => c.type).join(', ') || '—'],
               ['Target / SL', `${risk.target}% / ${risk.sl}%`],
