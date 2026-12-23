@@ -169,6 +169,59 @@ def check_connection(api_key=None, api_secret=None, symbol=None):
         return False
 
 
+def _next_year_expiries(client, exchange, symbol, next_year, today_str, known_future):
+    """Expiries falling in `next_year` (YYYY-MM-DD strings). Never raises.
+
+    1) get_expiries(year=next_year), works once Groww allows it.
+    2) Otherwise probe get_contracts() for the dates that follow the last known expiry: every 7 days
+       for 5 weeks (enough to see the next month's last expiry, which monthly resolution needs),
+       trying the day before when that date has no contracts (holiday shift). Probes are spaced out
+       and a rate-limit answer is retried once. A complete result is cached for 30 min, an
+       incomplete one (rate limited) for only 1 min so it is retried soon."""
+    key = (exchange, symbol, next_year, tuple(known_future))
+    hit = _next_year_cache.get(key)
+    if hit and time.time() - hit[0] < hit[2]:
+        return hit[1]
+    found, complete = [], True
+    try:
+        resp = client.get_expiries(exchange=exchange, underlying_symbol=symbol, year=next_year)
+        found = [e for e in resp.get('expiries', []) if e >= today_str]
+    except Exception as e:
+        logger.info(f"Groww get_expiries({symbol}, {next_year}) unavailable ({e}); probing contracts")
+        last = datetime.strptime(max(known_future), '%Y-%m-%d').date() if known_future else None
+        stop = False
+        for step in range(1, 6) if last else []:
+            base = last + timedelta(days=7 * step)
+            for cand in (base, base - timedelta(days=1)):
+                r, ok = None, False
+                for attempt in range(2):
+                    try:
+                        time.sleep(0.4)
+                        r, ok = client.get_contracts(exchange=exchange, underlying_symbol=symbol,
+                                                     expiry_date=cand.strftime('%Y-%m-%d')), True
+                        break
+                    except Exception as ex:
+                        if attempt == 0 and 'rate' in str(ex).lower():
+                            time.sleep(2.5)
+                            continue
+                        logger.warning(f"Groww contracts probe {cand} failed: {ex}")
+                        break
+                if not ok:
+                    complete, stop = False, True
+                    break
+                if (r or {}).get('contracts'):
+                    if cand.strftime('%Y-%m-%d') not in known_future:
+                        found.append(cand.strftime('%Y-%m-%d'))
+                    break
+            if stop:
+                break
+    _next_year_cache[key] = (time.time(), found, 1800 if complete else 60)
+    return found
+
+
+_next_year_cache = {}
+
+
 def get_groww_expiries(symbol, year=None, month=None):
     """Get expiry dates for a symbol from Groww API.
 
@@ -194,15 +247,14 @@ def get_groww_expiries(symbol, year=None, month=None):
             today_str = now.strftime('%Y-%m-%d')
             future = [e for e in expiries_raw if e >= today_str]
 
-            # If year is almost over and we don't have enough, also fetch next year
+            # If the year is almost over (e.g. 23 Dec: only 29 Dec left), also look at next year.
+            # Groww's get_expiries REJECTS a future year ("Year cannot be in the future"), which
+            # used to raise here and make the whole call return [] for the last ~9 days of every
+            # year, so recurring Strategy Builder runs found no expiry. Next-year dates are now
+            # best-effort: ask Groww first, else probe the contracts API week by week.
             if len(future) < 2 and not year and not month:
-                resp2 = client.get_expiries(
-                    exchange=exchange,
-                    underlying_symbol=symbol,
-                    year=y + 1
-                )
-                next_year_expiries = [e for e in resp2.get('expiries', []) if e >= today_str]
-                future = sorted(set(future + next_year_expiries))
+                future = sorted(set(future + _next_year_expiries(client, exchange, symbol, y + 1,
+                                                                 today_str, future)))
 
             # Convert from YYYY-MM-DD to DD-MM-YYYY (project standard)
             result = []
