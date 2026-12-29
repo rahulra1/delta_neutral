@@ -124,7 +124,7 @@ export default function StrategyBuilder() {
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(''), 3000); };
 
   const submit = endpoint => {
-    const payload = { name, underlying: asset, expiry, profile_id: profileId, recurring, legs, entry_conditions: entry, exit_conditions: exit, risk: { sl_pct: risk.sl, target_pct: risk.target, per_leg_sl: risk.legSl, trailing_sl: risk.trail, max_loss: risk.maxLoss, reentry: risk.reentry }, execution: { order_type: exec.orderType, product: exec.product, lots: exec.lots, square_off: exec.sqoff, days: exec.days, days_before_expiry_entry: exec.daysBeforeExpiryEntry, days_before_expiry_exit: exec.daysBeforeExpiryExit }, adjustments: adj };
+    const payload = { name, underlying: asset, expiry, profile_id: profileId, recurring, legs, entry_conditions: entry, exit_conditions: exit, risk: { sl_pct: risk.sl, target_pct: risk.target, trailing_sl: risk.trail, max_loss: risk.maxLoss, reentry: risk.reentry }, execution: { order_type: exec.orderType, product: exec.product, lots: exec.lots, square_off: exec.sqoff, days: exec.days, days_before_expiry_entry: exec.daysBeforeExpiryEntry, days_before_expiry_exit: exec.daysBeforeExpiryExit }, adjustments: adj };
     api.post(`/strategy-builder/${endpoint}`, payload).then(r => {
       showToast(endpoint === 'deploy' ? '🚀 Strategy deployed!' : endpoint === 'paper-trade' ? '📝 Paper trade started!' : '💾 Saved!');
       // If a recurring strategy was deployed, start the live monitor + log stream.
@@ -176,7 +176,7 @@ export default function StrategyBuilder() {
           )}
           {liveStatus?.legs?.length > 0 && (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '.78rem', marginBottom: 10 }}>
-              <thead><tr>{['Side', 'Type', 'Strike', 'Size', 'Entry', 'Expiry'].map(h => <th key={h} style={{ textAlign: 'left', padding: '3px 6px', color: 'var(--muted)', fontSize: '.64rem', borderBottom: '1px solid var(--border)' }}>{h}</th>)}</tr></thead>
+              <thead><tr>{['Side', 'Type', 'Strike', 'Size', 'Entry', 'Expiry', 'Leg SL', 'Leg TP'].map(h => <th key={h} style={{ textAlign: 'left', padding: '3px 6px', color: 'var(--muted)', fontSize: '.64rem', borderBottom: '1px solid var(--border)' }}>{h}</th>)}</tr></thead>
               <tbody>{liveStatus.legs.map((l, i) => (
                 <tr key={i} style={{ borderBottom: '1px solid var(--border)' }}>
                   <td style={{ padding: '3px 6px', color: l.side === 'sell' ? 'var(--red)' : 'var(--green)', fontWeight: 700 }}>{(l.side || '').toUpperCase()}</td>
@@ -185,8 +185,15 @@ export default function StrategyBuilder() {
                   <td style={{ padding: '3px 6px' }}>{l.size}</td>
                   <td style={{ padding: '3px 6px' }}>{(l.entry_price ?? 0).toFixed ? l.entry_price.toFixed(2) : l.entry_price}</td>
                   <td style={{ padding: '3px 6px' }}>{l.expiry}</td>
+                  <td style={{ padding: '3px 6px' }}>{l.sl_pct ? `${l.sl_pct}%` : 'off'}</td>
+                  <td style={{ padding: '3px 6px' }}>{l.tp_pct ? `${l.tp_pct}%` : 'off'}</td>
                 </tr>))}</tbody>
             </table>
+          )}
+          {liveStatus?.closed_legs?.length > 0 && (
+            <div style={{ fontSize: '.74rem', color: 'var(--muted)', marginBottom: 10 }}>
+              Closed legs: {liveStatus.closed_legs.map(c => `${c.symbol} ${c.reason === 'leg_sl' ? 'SL' : 'TP'} ${c.pnl}`).join(' · ')}
+            </div>
           )}
           <div style={{ fontWeight: 700, fontSize: '.78rem', marginBottom: 4 }}>Live Logs</div>
           <div style={{ background: '#0f172a', color: '#e2e8f0', padding: 10, borderRadius: 6, height: 160, overflowY: 'auto', fontFamily: 'monospace', fontSize: '.72rem', whiteSpace: 'pre-wrap' }}>
@@ -237,11 +244,14 @@ export default function StrategyBuilder() {
                   <select value={l.strike} onChange={e => updateLeg(i, 'strike', e.target.value)} style={{ padding: '6px 10px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12 }}>{STRIKES.map(s => <option key={s}>{s}</option>)}</select>
                 )}
                 <input type="number" min={1} value={l.lots} onChange={e => updateLeg(i, 'lots', +e.target.value || 1)} style={{ width: 60, padding: '6px 10px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12, textAlign: 'center' }} />
+                <input type="number" min={0} value={l.sl_pct ?? ''} onChange={e => updateLeg(i, 'sl_pct', e.target.value === '' ? null : Math.max(0, +e.target.value))} placeholder="SL % off" title="This leg's own stop loss, % of its entry premium. Blank = off (only the overall TP/SL applies)" style={{ width: 74, padding: '6px 8px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12, textAlign: 'center' }} />
+                <input type="number" min={0} value={l.tp_pct ?? ''} onChange={e => updateLeg(i, 'tp_pct', e.target.value === '' ? null : Math.max(0, +e.target.value))} placeholder="TP % off" title="This leg's own take profit, % of its entry premium. Blank = off (only the overall TP/SL applies)" style={{ width: 74, padding: '6px 8px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12, textAlign: 'center' }} />
                 <button style={{ background: 'none', border: 'none', color: 'var(--red)', cursor: 'pointer', fontSize: 16 }} onClick={() => setLegs(prev => prev.filter((_, j) => j !== i))}>✕</button>
               </div>
             ))}
             <div style={{ display: 'flex', gap: 16, marginTop: 12, fontSize: '.8rem', flexWrap: 'wrap' }}>
               <span style={{ color: 'var(--muted)' }}>Total Legs: <b>{legs.length}</b></span>
+              <span style={{ color: 'var(--muted)' }}>Leg SL / TP %: % of that leg's entry premium, closes only that leg. Blank = off.</span>
             </div>
           </div>
 
@@ -309,7 +319,6 @@ export default function StrategyBuilder() {
             <div className="sb-card-title">🛡 Risk Management</div>
             <div className="sb-field"><label>Overall Target / Take Profit (%)</label><input type="number" value={risk.target} onChange={e => setRisk(p => ({ ...p, target: +e.target.value }))} /><span className="hint">Close in profit at this % of premium collected</span></div>
             <div className="sb-field"><label>Overall Stop Loss (%)</label><input type="number" value={risk.sl} onChange={e => setRisk(p => ({ ...p, sl: +e.target.value }))} /><span className="hint">Close in loss at this % of premium collected</span></div>
-            <div className="sb-field"><label>Per-Leg Stop Loss (%)</label><input type="number" value={risk.legSl} onChange={e => setRisk(p => ({ ...p, legSl: +e.target.value }))} /><span className="hint">0 = disabled</span></div>
             <div className="sb-field"><label>Trailing SL (%)</label><input type="number" value={risk.trail} onChange={e => setRisk(p => ({ ...p, trail: +e.target.value }))} /><span className="hint">0 = disabled</span></div>
             <div className="sb-field"><label>Max Loss (absolute $)</label><input type="number" value={risk.maxLoss} onChange={e => setRisk(p => ({ ...p, maxLoss: +e.target.value }))} /><span className="hint">0 = no cap</span></div>
             <div className="sb-field"><label>Re-entry on SL</label><select value={risk.reentry} onChange={e => setRisk(p => ({ ...p, reentry: e.target.value }))}><option value="none">No Re-entry</option><option value="once">Re-enter Once</option><option value="unlimited">Unlimited</option></select></div>

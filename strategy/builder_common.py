@@ -74,6 +74,27 @@ def atm_index(chain, spot):
     return min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
 
 
+def leg_limits(leg_cfg):
+    """Per-leg SL / TP (% of that leg's entry premium) from a builder leg config.
+
+    Blank / missing / 0 = not defined, so that leg is only covered by the overall
+    trade TP/SL. Returns {'sl_pct': float|None, 'tp_pct': float|None}."""
+    out = {}
+    for k in ('sl_pct', 'tp_pct'):
+        v = (leg_cfg or {}).get(k)
+        try:
+            v = float(v) if v not in (None, '') else None
+        except (TypeError, ValueError):
+            v = None
+        out[k] = v if v and v > 0 else None
+    return out
+
+
+def has_leg_limits(legs):
+    """True when any leg has its own SL or TP defined."""
+    return any(float(l.get('sl_pct') or 0) > 0 or float(l.get('tp_pct') or 0) > 0 for l in legs or [])
+
+
 def premium_targets(legs, contract_value, target_pct, sl_pct):
     """TP / SL in $ from the NET premium of the placed legs (executed prices).
 

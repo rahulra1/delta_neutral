@@ -70,7 +70,7 @@ def place_legs(legs_cfg, chain, spot, asset, lots_per_leg, log=print):
     when a leg cannot be resolved. A placed leg is recorded only after Groww
     confirms it EXECUTED.
     """
-    from strategy.builder_common import atm_index
+    from strategy.builder_common import atm_index, leg_limits
     from api.groww import place_order, confirm_order_filled
 
     atm_idx = atm_index(chain, spot)
@@ -104,7 +104,7 @@ def place_legs(legs_cfg, chain, spot, asset, lots_per_leg, log=print):
         placed.append({'product_id': tsym, 'symbol': tsym, 'trading_symbol': tsym,
                        'type': leg['type'], 'strike': opt['strike'], 'side': leg['side'],
                        'size': qty, 'entry_price': opt['mark_price'],
-                       'entry_mark': opt['mark_price'], 'order_id': oid})
+                       'entry_mark': opt['mark_price'], 'order_id': oid, **leg_limits(leg)})
     return placed, results, None
 
 

@@ -43,6 +43,9 @@ class StrategyMonitor:
             self.lot_size = GROWW_CONTRACT_VALUE   # Groww leg size is already a quantity
         self._closing = False
         self._open_legs = list(self.legs)          # legs not yet confirmed closed (Groww)
+        # Held while a single leg is being closed; an external closer (e.g. a square-off
+        # watcher) takes it and sets running=False so a leg is never closed twice.
+        self.exit_lock = threading.RLock()
 
         self.running = False
         self.current_pnl = 0
@@ -156,16 +159,19 @@ class StrategyMonitor:
                         self._finish()
                         return
 
-                if pnl >= self.max_profit:
-                    self.exit_reason = 'max_profit'
-                    self._log(f"🎯 Max profit ${self.max_profit:.2f} reached! Closing all legs...")
-                    self._close_all()
-                    return
-                elif pnl <= -self.max_loss:
-                    self.exit_reason = 'max_loss'
-                    self._log(f"🛑 Max loss -${self.max_loss:.2f} hit! Closing all legs...")
-                    self._close_all()
-                    return
+                with self.exit_lock:
+                    if not self.running:
+                        return     # an external closer (square-off) owns the exit now
+                    if pnl >= self.max_profit:
+                        self.exit_reason = 'max_profit'
+                        self._log(f"🎯 Max profit ${self.max_profit:.2f} reached! Closing all legs...")
+                        self._close_all()
+                        return
+                    elif pnl <= -self.max_loss:
+                        self.exit_reason = 'max_loss'
+                        self._log(f"🛑 Max loss -${self.max_loss:.2f} hit! Closing all legs...")
+                        self._close_all()
+                        return
 
             except Exception as e:
                 self._log(f"⚠ Monitor error: {e}")
@@ -197,23 +203,26 @@ class StrategyMonitor:
                 reason = 'leg_tp'
             if not reason:
                 continue
-            self._log(f"{'🛑' if reason == 'leg_sl' else '🎯'} {leg['symbol']} hit leg "
-                      f"{'SL' if reason == 'leg_sl' else 'TP'} ({move_pct:+.1f}% vs "
-                      f"{'-' + str(sl) if reason == 'leg_sl' else '+' + str(tp)}%). Closing this leg...")
-            if self._close_leg(leg):
-                self.realized_pnl += leg_pnl
-                self.closed_legs.append({'symbol': leg['symbol'], 'pnl': round(leg_pnl, 2), 'reason': reason})
-                self.legs = [l for l in self.legs if l is not leg]
-                self._open_legs = [l for l in self._open_legs if l is not leg]
-                view[-1]['status'] = reason
-                any_closed = True
-                if self.on_leg_closed:
-                    try:
-                        self.on_leg_closed(self, leg, reason, leg_pnl)
-                    except Exception as e:
-                        self._log(f"⚠ leg-closed callback error: {e}")
-            else:
-                self._log(f"⚠ Could not close {leg['symbol']}; will retry next tick")
+            with self.exit_lock:
+                if not self.running:
+                    break      # stopped by an external closer; it owns the remaining legs
+                self._log(f"{'🛑' if reason == 'leg_sl' else '🎯'} {leg['symbol']} hit leg "
+                          f"{'SL' if reason == 'leg_sl' else 'TP'} ({move_pct:+.1f}% vs "
+                          f"{'-' + str(sl) if reason == 'leg_sl' else '+' + str(tp)}%). Closing this leg...")
+                if self._close_leg(leg):
+                    self.realized_pnl += leg_pnl
+                    self.closed_legs.append({'symbol': leg['symbol'], 'pnl': round(leg_pnl, 2), 'reason': reason})
+                    self.legs = [l for l in self.legs if l is not leg]
+                    self._open_legs = [l for l in self._open_legs if l is not leg]
+                    view[-1]['status'] = reason
+                    any_closed = True
+                    if self.on_leg_closed:
+                        try:
+                            self.on_leg_closed(self, leg, reason, leg_pnl)
+                        except Exception as e:
+                            self._log(f"⚠ leg-closed callback error: {e}")
+                else:
+                    self._log(f"⚠ Could not close {leg['symbol']}; will retry next tick")
         for c in self.closed_legs:
             view.append({'symbol': c['symbol'], 'pnl': c['pnl'], 'status': c['reason']})
         self._leg_view = view

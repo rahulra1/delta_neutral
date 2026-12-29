@@ -176,8 +176,7 @@ def _resume_db_strategies():
         _ltp = float((details or {}).get('leg_tp_pct') or 0) if isinstance(details, dict) else 0
         _leg_lim = _lsl > 0 or _ltp > 0 or any(
             float(l.get('sl_pct') or 0) > 0 or float(l.get('tp_pct') or 0) > 0 for l in legs)
-        if source in ('Option Chain', 'Strategy Builder') and ((max_profit > 0 and max_loss > 0) or
-                                                                (source == 'Option Chain' and (max_profit > 0 or max_loss > 0 or _leg_lim))):
+        if source in ('Option Chain', 'Strategy Builder') and (max_profit > 0 or max_loss > 0 or _leg_lim):
             # NSE/BSE Strategy Builder legs are Groww trading symbols: price/close via Groww.
             _gw = source == 'Strategy Builder' and asset not in ('BTC', 'ETH')
             mon = StrategyMonitor(
@@ -8877,12 +8876,15 @@ def _deploy_builder_groww(data, asset, legs_cfg, broker):
 
     monitor_id = None
     # A partial fill leaves an unhedged structure: do not auto-manage it.
-    if not failed and (max_profit > 0 or max_loss > 0):
+    from strategy.builder_common import has_leg_limits
+    _leg_lim = has_leg_limits(placed_legs)
+    if not failed and (max_profit > 0 or max_loss > 0 or _leg_lim):
         _HUGE = 1e12
         mon = StrategyMonitor(legs=placed_legs,
                               max_profit=max_profit if max_profit > 0 else _HUGE,
                               max_loss=max_loss if max_loss > 0 else _HUGE,
-                              asset=asset, lot_size=groww_exec.GROWW_CONTRACT_VALUE, broker='groww')
+                              asset=asset, lot_size=groww_exec.GROWW_CONTRACT_VALUE, broker='groww',
+                              on_leg_closed=_make_leg_closed_cb(sid))
         mon.user_id = current_user_id()
         mon.sid = sid
         mon.profile_id = data.get('profile_id')
@@ -8965,6 +8967,7 @@ def api_deploy_strategy_builder():
 
     # Resolve each leg to a real option
     import re
+    from strategy.builder_common import leg_limits
     results = []
     placed_legs = []
     lots_per_leg = int(data.get('execution', {}).get('lots', 1))
@@ -9009,7 +9012,7 @@ def api_deploy_strategy_builder():
                 'product_id': opt['product_id'], 'symbol': opt['symbol'],
                 'type': leg['type'], 'strike': opt['strike'],
                 'side': leg['side'], 'size': size,
-                'entry_price': fill, 'entry_mark': mark,
+                'entry_price': fill, 'entry_mark': mark, **leg_limits(leg),
             })
             position_tracker.open(current_user_id(), opt['product_id'], opt['symbol'],
                 type=leg['type'], strike=opt['strike'],
@@ -9051,10 +9054,14 @@ def api_deploy_strategy_builder():
     track_strategy(sid, 'Strategy Builder', data.get('name', 'Unnamed'), current_user_id(), details=data)
 
     monitor_id = None
-    if max_profit > 0 and max_loss > 0:
+    # Arm the monitor when the overall TP/SL or ANY leg's own SL/TP is set. The overall
+    # TP/SL then covers the whole trade, including P&L already booked by closed legs.
+    from strategy.builder_common import has_leg_limits
+    if max_profit > 0 or max_loss > 0 or has_leg_limits(placed_legs):
         mon = StrategyMonitor(
             legs=placed_legs, max_profit=max_profit, max_loss=max_loss,
             asset=asset, lot_size=lot_size,
+            on_leg_closed=_make_leg_closed_cb(sid),
         )
         mon.user_id = current_user_id()
         mon.sid = sid

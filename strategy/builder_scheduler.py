@@ -215,12 +215,14 @@ class BuilderScheduler:
 
     @property
     def running_pnl(self):
-        """Live UNREALIZED P&L of currently-open positions only. This is what
-        TP/SL act on. Does NOT include realized/cumulative P&L."""
+        """Live P&L of currently-open positions: unrealized P&L of their open legs plus
+        P&L already booked by legs that exited on their own SL/TP. Does NOT include
+        cumulative P&L of fully closed positions."""
         total = 0.0
         with self._open_lock:
             positions = [p for p in self._open_positions]
         for pos in positions:
+            total += float(pos.get('realized_pnl') or 0)
             for l in pos.get('legs', []):
                 mark = self._mark(l)
                 sign = 1 if l['side'] == 'sell' else -1
@@ -237,8 +239,11 @@ class BuilderScheduler:
         with self._open_lock:
             positions = [dict(p) for p in self._open_positions]
         open_legs = []
+        closed_legs = []
         running = 0.0
         for pos in positions:
+            running += float(pos.get('realized_pnl') or 0)
+            closed_legs += [{**c, 'entry_id': pos.get('entry_id')} for c in pos.get('closed_legs', [])]
             for l in pos.get('legs', []):
                 mark = self._mark(l)
                 sign = 1 if l['side'] == 'sell' else -1
@@ -257,6 +262,7 @@ class BuilderScheduler:
             'total_entries': self.total_entries,
             'open_positions': len(positions),
             'legs': open_legs,
+            'closed_legs': closed_legs,
             'trade_log': self.trade_log[-20:],
             'expiry_type': self.expiry_key,
             'days': self.days,
@@ -267,7 +273,7 @@ class BuilderScheduler:
     def _run_one_entry(self):
         from api.orders import place_order, order_fill_price
         from strategy.builder_common import (
-            resolve_builder_expiry, resolve_leg_to_option, atm_index, premium_targets)
+            resolve_builder_expiry, resolve_leg_to_option, atm_index, premium_targets, leg_limits)
         from strategy.monitor import StrategyMonitor
         if self._groww:
             from api.groww import get_groww_expiries as get_expiries, get_groww_chain as get_option_chain_full
@@ -332,47 +338,35 @@ class BuilderScheduler:
             placed.append({'product_id': opt['product_id'], 'symbol': opt['symbol'],
                            'type': leg['type'], 'strike': opt['strike'],
                            'side': leg['side'], 'size': size,
-                           'entry_price': fill, 'entry_mark': mark})
+                           'entry_price': fill, 'entry_mark': mark, **leg_limits(leg)})
 
         if not placed:
             self._print("[Builder Sched] No legs placed this cycle")
             return
 
-        self.total_entries += 1
-        entry_id = self.total_entries
-        with self._open_lock:
-            self._open_positions.append({'entry_id': entry_id, 'expiry': expiry, 'legs': placed})
-        self._print(f"[Builder Sched] Entry #{entry_id}: {len(placed)} legs @ {expiry}")
-
-        # Hand to a StrategyMonitor for TP/SL (if risk set); force-close on
-        # square-off / days-before-expiry handled by a lightweight watcher.
-        # TP / SL = target% / sl% of the NET premium at the executed prices.
+        # TP / SL = target% / sl% of the NET premium at the executed prices. Frozen on
+        # the position so a restart (or a leg closing on its own SL/TP) keeps the same
+        # overall thresholds.
         cv = self._contract_value()
         self._cv = cv
         net, max_profit, max_loss = premium_targets(placed, cv, self.target_pct, self.sl_pct)
+
+        self.total_entries += 1
+        entry_id = self.total_entries
+        pos = {'entry_id': entry_id, 'expiry': expiry, 'legs': placed,
+               'max_profit': max_profit, 'max_loss': max_loss, 'realized_pnl': 0.0}
+        with self._open_lock:
+            self._open_positions.append(pos)
+        self._print(f"[Builder Sched] Entry #{entry_id}: {len(placed)} legs @ {expiry}")
         self._print(f"[Builder Sched] Net premium ${net:,.2f} (sell − buy, at fills) → "
                     f"TP ${max_profit:,.2f} ({self.target_pct}%) | SL −${max_loss:,.2f} ({self.sl_pct}%)")
+        for l in placed:
+            if l.get('sl_pct') or l.get('tp_pct'):
+                self._print(f"[Builder Sched]   leg {l['symbol']}: SL {l.get('sl_pct') or 'off'}% / "
+                            f"TP {l.get('tp_pct') or 'off'}% of its entry premium")
 
-        mon = None
-        if max_profit > 0 or max_loss > 0:
-            # Arm the monitor if EITHER side is set; use a very large threshold
-            # for the unset side so only the configured exit can trigger.
-            _HUGE = 1e12
-            mon = StrategyMonitor(legs=placed,
-                                  max_profit=max_profit if max_profit > 0 else _HUGE,
-                                  max_loss=max_loss if max_loss > 0 else _HUGE,
-                                  asset=self.asset, lot_size=cv, broker=self._broker)
-            mon.user_id = self._user_id
-            mon.sid = self._sid
-            mon.profile_id = self.profile_id
-            mon.on_complete = lambda pnl, reason, eid=entry_id: self._on_position_closed(eid, pnl, reason)
-            mon.start()
-            self._monitors.append(mon)
-
-        # Watcher thread: force-close at square-off time or within exit window.
-        t = threading.Thread(target=self._expiry_exit_watch,
-                             args=(entry_id, placed, expiry, mon), daemon=True)
-        t.start()
+        # TP/SL monitor (overall + per-leg) and the square-off / expiry watcher.
+        self._rearm_position(pos)
         self._persist_state()
         self._track_legs(placed)
 
@@ -396,17 +390,24 @@ class BuilderScheduler:
             if datetime.now(IST) < exit_target:
                 continue
 
+            # Stop the monitor first, under its exit lock, so an in-flight per-leg close
+            # finishes (and updates the position) and no new one can start.
+            if mon is not None:
+                with mon.exit_lock:
+                    mon.running = False
             # Atomically CLAIM the position so only one closer acts on it.
             with self._open_lock:
-                claimed = any(p.get('entry_id') == entry_id for p in self._open_positions)
-                if claimed:
+                pos = next((p for p in self._open_positions if p.get('entry_id') == entry_id), None)
+                if pos is not None:
                     self._open_positions = [p for p in self._open_positions
                                             if p.get('entry_id') != entry_id]
-            if not claimed:
+            if pos is None:
                 return  # someone else already closed it
+            # Only the legs still OPEN (legs that hit their own SL/TP are already closed).
+            placed = list(pos.get('legs', []))
 
             # Book realized PnL from current marks BEFORE closing, then close.
-            realized = 0.0
+            realized = float(pos.get('realized_pnl') or 0)
             for l in placed:
                 mark = self._mark(l)
                 sign = 1 if l['side'] == 'sell' else -1
@@ -688,8 +689,13 @@ class BuilderScheduler:
         return entry_id
 
     def _rearm_position(self, pos):
-        """Re-create the TP/SL monitor + expiry watcher for a restored position."""
+        """Create the TP/SL monitor + expiry watcher for an open position (fresh entry,
+        restore after restart, or adopted broker legs).
+
+        The monitor watches the overall trade TP/SL and, for legs that define their own
+        sl_pct / tp_pct, closes just that leg when its limit is hit."""
         from strategy.monitor import StrategyMonitor
+        from strategy.builder_common import premium_targets, has_leg_limits
         placed = pos.get('legs', [])
         expiry = pos.get('expiry')
         entry_id = pos.get('entry_id')
@@ -697,15 +703,20 @@ class BuilderScheduler:
             return
         cv = self._contract_value()
         self._cv = cv
-        from strategy.builder_common import premium_targets
-        _, max_profit, max_loss = premium_targets(placed, cv, self.target_pct, self.sl_pct)
+        if pos.get('max_profit') is not None and pos.get('max_loss') is not None:
+            max_profit, max_loss = float(pos['max_profit']), float(pos['max_loss'])
+        else:   # older rows / adopted legs: derive from the legs
+            _, max_profit, max_loss = premium_targets(placed, cv, self.target_pct, self.sl_pct)
         mon = None
-        if max_profit > 0 or max_loss > 0:
+        if max_profit > 0 or max_loss > 0 or has_leg_limits(placed):
             _HUGE = 1e12
             mon = StrategyMonitor(legs=placed,
                                   max_profit=max_profit if max_profit > 0 else _HUGE,
                                   max_loss=max_loss if max_loss > 0 else _HUGE,
-                                  asset=self.asset, lot_size=cv, broker=self._broker)
+                                  asset=self.asset, lot_size=cv, broker=self._broker,
+                                  realized_pnl=float(pos.get('realized_pnl') or 0),
+                                  on_leg_closed=lambda m, leg, reason, leg_pnl, eid=entry_id:
+                                      self._on_leg_closed(eid, leg, reason, leg_pnl))
             mon.user_id = self._user_id
             mon.sid = self._sid
             mon.profile_id = self.profile_id
@@ -715,6 +726,27 @@ class BuilderScheduler:
         t = threading.Thread(target=self._expiry_exit_watch,
                              args=(entry_id, placed, expiry, mon), daemon=True)
         t.start()
+
+    def _on_leg_closed(self, entry_id, leg, reason, leg_pnl):
+        """A single leg hit its own SL/TP and was closed by the monitor: drop it from the
+        open position and keep its P&L on the position (booked into cumulative P&L when
+        the whole position closes), so square-off never re-closes it."""
+        with self._open_lock:
+            pos = next((p for p in self._open_positions if p.get('entry_id') == entry_id), None)
+            if pos is None:
+                return
+            pos['legs'] = [l for l in pos.get('legs', []) if l.get('product_id') != leg.get('product_id')]
+            pos['realized_pnl'] = float(pos.get('realized_pnl') or 0) + float(leg_pnl or 0)
+            pos.setdefault('closed_legs', []).append(
+                {'symbol': leg.get('symbol'), 'pnl': round(float(leg_pnl or 0), 2), 'reason': reason})
+        self._untrack_legs([leg])
+        self.trade_log.append({'ts': datetime.now(IST).isoformat(), 'entry_id': entry_id,
+                               'action': 'LEG_EXIT', 'symbol': leg.get('symbol'),
+                               'pnl': round(float(leg_pnl or 0), 2), 'reason': reason})
+        self._print(f"[Builder Sched] Position #{entry_id}: {leg.get('symbol')} closed on its own "
+                    f"{'SL' if reason == 'leg_sl' else 'TP'} | leg PnL ${leg_pnl:+.2f} | "
+                    f"{len(pos['legs'])} leg(s) still open")
+        self._persist_state()
 
     def _print(self, msg):
         print(msg)
