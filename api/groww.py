@@ -169,16 +169,18 @@ def check_connection(api_key=None, api_secret=None, symbol=None):
         return False
 
 
-def _next_year_expiries(client, exchange, symbol, next_year, today_str, known_future):
+def _next_year_expiries(client, exchange, symbol, next_year, today_str, known_future, anchor=None):
     """Expiries falling in `next_year` (YYYY-MM-DD strings). Never raises.
 
     1) get_expiries(year=next_year), works once Groww allows it.
-    2) Otherwise probe get_contracts() for the dates that follow the last known expiry: every 7 days
-       for 5 weeks (enough to see the next month's last expiry, which monthly resolution needs),
+    2) Otherwise probe get_contracts() for the dates that follow the last expiry of this year
+       (`anchor`, which may already be PAST, e.g. on 30 Dec after the 29 Dec expiry; falls back
+       to today): every 7 days for 5 weeks (enough to see the next month's last expiry, which
+       monthly resolution needs),
        trying the day before when that date has no contracts (holiday shift). Probes are spaced out
        and a rate-limit answer is retried once. A complete result is cached for 30 min, an
        incomplete one (rate limited) for only 1 min so it is retried soon."""
-    key = (exchange, symbol, next_year, tuple(known_future))
+    key = (exchange, symbol, next_year, tuple(known_future), anchor)
     hit = _next_year_cache.get(key)
     if hit and time.time() - hit[0] < hit[2]:
         return hit[1]
@@ -188,11 +190,17 @@ def _next_year_expiries(client, exchange, symbol, next_year, today_str, known_fu
         found = [e for e in resp.get('expiries', []) if e >= today_str]
     except Exception as e:
         logger.info(f"Groww get_expiries({symbol}, {next_year}) unavailable ({e}); probing contracts")
-        last = datetime.strptime(max(known_future), '%Y-%m-%d').date() if known_future else None
+        # Anchor on the last expiry of this year even if it is already past: with no future
+        # expiry left (e.g. 30 Dec) anchoring on future dates probed nothing and returned [].
+        last_s = max([*known_future, *([anchor] if anchor else [])], default=None)
+        last = datetime.strptime(last_s, '%Y-%m-%d').date() if last_s else \
+            datetime.strptime(today_str, '%Y-%m-%d').date()
         stop = False
-        for step in range(1, 6) if last else []:
+        for step in range(1, 6):
             base = last + timedelta(days=7 * step)
             for cand in (base, base - timedelta(days=1)):
+                if cand.strftime('%Y-%m-%d') < today_str:
+                    continue
                 r, ok = None, False
                 for attempt in range(2):
                     try:
@@ -254,7 +262,8 @@ def get_groww_expiries(symbol, year=None, month=None):
             # best-effort: ask Groww first, else probe the contracts API week by week.
             if len(future) < 2 and not year and not month:
                 future = sorted(set(future + _next_year_expiries(client, exchange, symbol, y + 1,
-                                                                 today_str, future)))
+                                                                 today_str, future,
+                                                                 anchor=max(expiries_raw, default=None))))
 
             # Convert from YYYY-MM-DD to DD-MM-YYYY (project standard)
             result = []

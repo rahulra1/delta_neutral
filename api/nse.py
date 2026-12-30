@@ -88,11 +88,14 @@ def _fetch_chain_raw(symbol):
     return cached
 
 
-def get_nse_expiries(symbol):
-    """Return sorted expiry dates (DD-MM-YYYY) from live NSE data."""
+def get_nse_expiries(symbol, fallback=True):
+    """Return sorted expiry dates (DD-MM-YYYY) from live NSE data.
+
+    fallback=False returns [] when NSE is unreachable instead of GENERATED Thursday dates
+    (those are guesses: NIFTY expires on Tuesdays and BANKNIFTY is monthly-only)."""
     data = _fetch_chain_raw(symbol)
     if not data:
-        return _generate_expiries()
+        return _generate_expiries() if fallback else []
     expiries = data.get('records', {}).get('expiryDates', [])
     # NSE returns expiryDates in an unspecified order; parse to real dates and
     # sort ascending so expiries[0] is reliably the nearest (matches the Delta

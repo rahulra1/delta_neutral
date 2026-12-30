@@ -8034,6 +8034,7 @@ def api_expiries():
         live = 'testnet' not in base and 'demo' not in base
         return jsonify(expiries=get_expiries(asset), source='Delta Exchange',
                        endpoint=base, live=live)
+    groww_err = None
     if _use_groww_for_nse(request.args.get('profile_id')):
         from api.groww import get_groww_expiries
         try:
@@ -8044,8 +8045,13 @@ def api_expiries():
         if gw_exp:
             return jsonify(expiries=gw_exp, source='Groww',
                            endpoint='groww.in', live=True)
+        groww_err = f'Groww returned no {asset} expiries (token expired/invalid? check the Groww profile)'
     from api.nse import get_nse_expiries
-    return jsonify(expiries=get_nse_expiries(asset), source='NSE',
+    nse_exp = get_nse_expiries(asset, fallback=False)
+    if not nse_exp:
+        return jsonify(expiries=[], source='NSE', endpoint='nseindia.com', live=False,
+                       error=(groww_err + '; ' if groww_err else '') + 'NSE option chain unreachable')
+    return jsonify(expiries=nse_exp, source='NSE',
                    endpoint='nseindia.com', live=True)
 
 

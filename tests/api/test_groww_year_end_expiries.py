@@ -93,3 +93,23 @@ def test_mid_year_unchanged():
             return {'expiries': ['2026-06-02', '2026-06-09', '2026-06-16']}
     out = run(C2(set()), today=datetime(2026, 6, 1, 9, 30, tzinfo=IST))
     assert out == ['02-06-2026', '09-06-2026', '16-06-2026'] and not c.contract_calls
+
+
+def test_after_last_expiry_of_year_still_finds_next_year():
+    """30 Dec: the last 2026 expiry (29 Dec) is past, so no future 2026 date is left.
+    Before the fix the probe had no anchor and returned [] (Jan 5 never showed)."""
+    c = FakeClient({'2027-01-05', '2027-01-12', '2027-01-19', '2027-01-25', '2027-02-02'})
+    out = run(c, today=datetime(2026, 12, 30, 9, 30, tzinfo=IST))
+    assert out[0] == '05-01-2027'
+    assert '25-01-2027' in out                           # Republic Day shift, Jan monthly
+
+
+def test_monthly_only_index_after_last_expiry_of_year():
+    """BANKNIFTY has monthly expiries only: on 30 Dec the January monthly must be found."""
+    class Monthly(FakeClient):
+        def get_expiries(self, exchange, underlying_symbol, year, month=None):
+            if year > 2026:
+                raise Exception('Year cannot be in the future')
+            return {'expiries': ['2026-10-27', '2026-11-24', '2026-12-29']}
+    out = run(Monthly({'2027-01-25'}), today=datetime(2026, 12, 30, 9, 30, tzinfo=IST))
+    assert out == ['25-01-2027']

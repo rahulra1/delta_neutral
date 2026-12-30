@@ -114,7 +114,7 @@ export default function StrategyBuilder() {
   };
 
   useEffect(() => { api.get('/profiles').then(r => { const p = r.data.profiles || []; setProfiles(p); if (p.length) setProfileId(p[0].id); }); }, []);
-  useEffect(() => { if (!profileId) return; api.get('/expiries', { params: { asset, profile_id: profileId } }).then(r => { const e = r.data.expiries || []; setExpiries(e); setExpirySource({ source: r.data.source, endpoint: r.data.endpoint, live: r.data.live }); }); }, [asset, profileId]);
+  useEffect(() => { if (!profileId) return; api.get('/expiries', { params: { asset, profile_id: profileId } }).then(r => { const e = r.data.expiries || []; setExpiries(e); setExpirySource({ source: r.data.source, endpoint: r.data.endpoint, live: r.data.live, error: r.data.error }); }); }, [asset, profileId]);
   // Daily expiry types only apply to crypto; reset if the asset can't do daily.
   useEffect(() => { if (!CRYPTO.has(asset) && (expiry === 'daily' || expiry === 'next_daily')) setExpiry('next_weekly'); }, [asset, expiry]);
   const resolvedExpiry = useMemo(() => resolveExpiryType(expiry, expiries), [expiry, expiries]);
@@ -219,6 +219,7 @@ export default function StrategyBuilder() {
                   {expirySource && expirySource.live === true && expirySource.source === 'Delta Exchange' && <span style={{ color: 'var(--green)', fontWeight: 700 }}> · LIVE</span>}
                 </span>
                 {expirySource?.endpoint && <span className="hint" style={{ fontSize: '.62rem', opacity: .7 }}>{expirySource.endpoint}</span>}
+                {expirySource?.error && <span className="hint" style={{ color: 'var(--red)', fontWeight: 700 }}>⚠ {expirySource.error}</span>}
               </div>
               <div className="sb-field"><label>API Profile</label><select value={profileId} onChange={e => setProfileId(e.target.value)}><option value="">Default Keys</option>{profiles.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></div>
             </div>
