@@ -136,3 +136,17 @@ def test_rearm_uses_frozen_targets_and_realized(no_db):
         s._rearm_position(pos)
     mon = s._monitors[-1]
     assert (mon.max_profit, mon.max_loss, mon.realized_pnl) == (0.5, 1.0, -0.6)
+
+
+def test_recurring_groww_chain_called_with_symbol_then_expiry(monkeypatch):
+    """Regression: the scheduler called get_groww_chain(expiry, symbol) (Delta order) ->
+    'Invalid expiry format: BANKNIFTY' and every recurring NSE entry was skipped."""
+    import api.groww as gw
+    calls = []
+    s = BuilderScheduler(config={'legs': [], 'expiry': 'weekly'}, asset='BANKNIFTY')
+    s._broker = 'groww'
+    s._print = lambda *_: None
+    monkeypatch.setattr(gw, 'get_groww_expiries', lambda a: ['25-01-2027'])
+    monkeypatch.setattr(gw, 'get_groww_chain', lambda *a: calls.append(a) or (None, None, None))
+    s._run_one_entry()
+    assert calls == [('BANKNIFTY', '25-01-2027')]

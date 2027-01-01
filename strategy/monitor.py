@@ -14,13 +14,16 @@ class StrategyMonitor:
     """Monitors a multi-leg option strategy and closes at max profit or max loss."""
 
     def __init__(self, legs, max_profit, max_loss, asset='BTC', lot_size=0.001, interval=10, on_complete=None,
-                 broker=None, leg_sl_pct=0, leg_tp_pct=0, realized_pnl=0.0, on_leg_closed=None):
+                 broker=None, leg_sl_pct=0, leg_tp_pct=0, realized_pnl=0.0, on_leg_closed=None,
+                 square_off_at=None):
         """
         legs: list of {product_id, symbol, type, strike, side, size, entry_price, sl_pct?, tp_pct?}
         max_profit / max_loss: absolute thresholds on the WHOLE trade (positive values, 0 = disabled)
         leg_sl_pct / leg_tp_pct: default per-leg SL / TP as % of that leg's entry premium (0 = disabled);
             a leg's own 'sl_pct' / 'tp_pct' overrides the default. A leg that hits its SL/TP is closed
             on its own and the rest of the trade keeps running. Its P&L is booked into realized_pnl.
+        square_off_at: optional tz-aware datetime; all open legs are closed once it passes
+            (Intraday / MIS positions).
         """
         _HUGE = 1e12
         self.legs = list(legs)                     # legs still OPEN
@@ -46,6 +49,7 @@ class StrategyMonitor:
         # Held while a single leg is being closed; an external closer (e.g. a square-off
         # watcher) takes it and sets running=False so a leg is never closed twice.
         self.exit_lock = threading.RLock()
+        self.square_off_at = square_off_at
 
         self.running = False
         self.current_pnl = 0
@@ -88,6 +92,17 @@ class StrategyMonitor:
             if not self.running:
                 break
             try:
+                if self._square_off_due():
+                    with self.exit_lock:
+                        if not self.running:
+                            return
+                        self.exit_reason = 'square_off'
+                        self._log(f"⏰ Intraday square-off time {self.square_off_at.strftime('%H:%M')} reached. "
+                                  f"Closing all legs...")
+                        self._close_all()
+                    if not self.running:
+                        return
+                    continue   # Groww: legs that failed to close are retried by the _closing path
                 pnl = self.realized_pnl
                 details = []
                 leg_marks = []                 # (leg, mark, leg_pnl) for open legs with data
@@ -175,6 +190,17 @@ class StrategyMonitor:
 
             except Exception as e:
                 self._log(f"⚠ Monitor error: {e}")
+
+    def _square_off_due(self):
+        """True when the intraday square-off time has passed and closing orders can go out."""
+        if self.square_off_at is None or self._closing:
+            return False
+        if datetime.now(self.square_off_at.tzinfo) < self.square_off_at:
+            return False
+        if self._groww:
+            from strategy.groww_exec import market_open
+            return market_open()
+        return True
 
     def _leg_limits(self, leg):
         sl = leg.get('sl_pct')

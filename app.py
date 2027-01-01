@@ -176,15 +176,36 @@ def _resume_db_strategies():
         _ltp = float((details or {}).get('leg_tp_pct') or 0) if isinstance(details, dict) else 0
         _leg_lim = _lsl > 0 or _ltp > 0 or any(
             float(l.get('sl_pct') or 0) > 0 or float(l.get('tp_pct') or 0) > 0 for l in legs)
-        if source in ('Option Chain', 'Strategy Builder') and (max_profit > 0 or max_loss > 0 or _leg_lim):
+        if source in ('Option Chain', 'Strategy Builder') and (max_profit > 0 or max_loss > 0 or _leg_lim
+                                                                or (details or {}).get('square_off_at')):
             # NSE/BSE Strategy Builder legs are Groww trading symbols: price/close via Groww.
             _gw = source == 'Strategy Builder' and asset not in ('BTC', 'ETH')
+            _sq = None
+            if isinstance(details, dict) and details.get('square_off_at'):
+                try:
+                    _sq = datetime.fromisoformat(details['square_off_at'])
+                except (ValueError, TypeError):
+                    _sq = None
+            if _sq is not None and datetime.now(_sq.tzinfo).date() > _sq.date():
+                # Intraday (MIS) from an earlier session: the broker has already squared it off.
+                # Do NOT resume: a closing order now would open a fresh position.
+                logger.warning(f"[resume] {sid} — intraday position from {_sq.date()} not resumed "
+                               f"(broker auto square-off)")
+                all_tracked[sid]['status'] = 'closed'
+                for _l in legs:
+                    if isinstance(_l, dict) and _l.get('product_id'):
+                        position_tracker.close(user_id, _l['product_id'])
+                try:
+                    update_strategy_db(sid, status='closed', exit_reason='intraday_expired')
+                except Exception:
+                    pass
+                continue
             mon = StrategyMonitor(
                 legs=legs, max_profit=max_profit, max_loss=max_loss,
                 asset=asset, lot_size=lot_size, broker='groww' if _gw else None,
                 leg_sl_pct=_lsl, leg_tp_pct=_ltp,
                 realized_pnl=float((details or {}).get('realized_pnl') or 0) if isinstance(details, dict) else 0,
-                on_leg_closed=_make_leg_closed_cb(sid),
+                on_leg_closed=_make_leg_closed_cb(sid), square_off_at=_sq,
             )
             mon.current_pnl = d['pnl'] or 0
             mon.user_id = user_id
@@ -8847,8 +8868,22 @@ def _deploy_builder_groww(data, asset, legs_cfg, broker):
     if not chain or not spot:
         return jsonify(error="Failed to fetch Groww option chain"), 500
 
-    lots_per_leg = int(data.get('execution', {}).get('lots', 1))
-    placed_legs, results, err = groww_exec.place_legs(legs_cfg, chain, spot, asset, lots_per_leg)
+    execu = data.get('execution', {}) or {}
+    lots_per_leg = int(execu.get('lots', 1))
+    product = groww_exec.broker_product(execu)
+    square_off_at = None
+    if product == 'MIS':
+        # Intraday: same-day square-off at the configured time (capped at the MIS cutoff).
+        from datetime import datetime as _dt
+        from strategy.builder_scheduler import _parse_hhmm
+        hh, mm = groww_exec.intraday_squareoff(*_parse_hhmm(execu.get('square_off', '15:15'), 15, 15))
+        now = _dt.now(groww_exec.IST)
+        square_off_at = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if now >= square_off_at:
+            return jsonify(error=f"Intraday (MIS) square-off {hh:02d}:{mm:02d} IST has already passed today; "
+                                 f"use Overnight (NRML) or deploy earlier"), 400
+    placed_legs, results, err = groww_exec.place_legs(legs_cfg, chain, spot, asset, lots_per_leg,
+                                                      product=product)
     if err:
         return jsonify(error=err), 400
     if not placed_legs:
@@ -8878,19 +8913,21 @@ def _deploy_builder_groww(data, asset, legs_cfg, broker):
     data['net_premium'] = round(net, 4)
     data['max_profit'] = max_profit
     data['max_loss'] = max_loss
+    data['product'] = product
+    data['square_off_at'] = square_off_at.isoformat() if square_off_at else None
     track_strategy(sid, 'Strategy Builder', data.get('name', 'Unnamed'), current_user_id(), details=data)
 
     monitor_id = None
     # A partial fill leaves an unhedged structure: do not auto-manage it.
     from strategy.builder_common import has_leg_limits
     _leg_lim = has_leg_limits(placed_legs)
-    if not failed and (max_profit > 0 or max_loss > 0 or _leg_lim):
+    if not failed and (max_profit > 0 or max_loss > 0 or _leg_lim or square_off_at):
         _HUGE = 1e12
         mon = StrategyMonitor(legs=placed_legs,
                               max_profit=max_profit if max_profit > 0 else _HUGE,
                               max_loss=max_loss if max_loss > 0 else _HUGE,
                               asset=asset, lot_size=groww_exec.GROWW_CONTRACT_VALUE, broker='groww',
-                              on_leg_closed=_make_leg_closed_cb(sid))
+                              on_leg_closed=_make_leg_closed_cb(sid), square_off_at=square_off_at)
         mon.user_id = current_user_id()
         mon.sid = sid
         mon.profile_id = data.get('profile_id')

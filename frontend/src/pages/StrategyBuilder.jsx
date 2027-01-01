@@ -118,13 +118,17 @@ export default function StrategyBuilder() {
   // Daily expiry types only apply to crypto; reset if the asset can't do daily.
   useEffect(() => { if (!CRYPTO.has(asset) && (expiry === 'daily' || expiry === 'next_daily')) setExpiry('next_weekly'); }, [asset, expiry]);
   const resolvedExpiry = useMemo(() => resolveExpiryType(expiry, expiries), [expiry, expiries]);
+  // Product type applies to NSE/BSE (Groww) only; Delta has no MIS/NRML.
+  const isCrypto = CRYPTO.has(asset);
+  const intraday = !isCrypto && exec.product === 'intraday';
+  const INTRADAY_CUTOFF = '15:30';
   useEffect(() => { if (!resolvedExpiry || !profileId) return; api.get('/chain', { params: { asset, expiry: resolvedExpiry, profile_id: profileId } }).then(r => { setChainData(r.data.chain || []); setSpot(r.data.spot_price || 0); }).catch(() => {}); }, [asset, resolvedExpiry, profileId]);
 
   const updateLeg = (i, k, v) => setLegs(prev => prev.map((l, j) => j === i ? { ...l, [k]: v } : l));
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(''), 3000); };
 
   const submit = endpoint => {
-    const payload = { name, underlying: asset, expiry, profile_id: profileId, recurring, legs, entry_conditions: entry, exit_conditions: exit, risk: { sl_pct: risk.sl, target_pct: risk.target, trailing_sl: risk.trail, max_loss: risk.maxLoss, reentry: risk.reentry }, execution: { order_type: exec.orderType, product: exec.product, lots: exec.lots, square_off: exec.sqoff, days: exec.days, days_before_expiry_entry: exec.daysBeforeExpiryEntry, days_before_expiry_exit: exec.daysBeforeExpiryExit }, adjustments: adj };
+    const payload = { name, underlying: asset, expiry, profile_id: profileId, recurring, legs, entry_conditions: entry, exit_conditions: exit, risk: { sl_pct: risk.sl, target_pct: risk.target, trailing_sl: risk.trail, max_loss: risk.maxLoss, reentry: risk.reentry }, execution: { order_type: exec.orderType, product: exec.product, lots: exec.lots, square_off: exec.sqoff, days: exec.days, days_before_expiry_entry: exec.daysBeforeExpiryEntry, days_before_expiry_exit: intraday ? '' : exec.daysBeforeExpiryExit }, adjustments: adj };
     api.post(`/strategy-builder/${endpoint}`, payload).then(r => {
       showToast(endpoint === 'deploy' ? '🚀 Strategy deployed!' : endpoint === 'paper-trade' ? '📝 Paper trade started!' : '💾 Saved!');
       // If a recurring strategy was deployed, start the live monitor + log stream.
@@ -299,16 +303,22 @@ export default function StrategyBuilder() {
             ))}
             <div style={{ fontSize: '.72rem', color: 'var(--muted)', marginTop: 8 }}>ANY condition being TRUE (OR logic) will trigger exit</div>
             <div style={{ borderTop: '1px solid var(--border)', marginTop: 10, paddingTop: 10 }}>
-              <div className="sb-field"><label>Square Off Time</label><input type="time" value={exec.sqoff} onChange={e => setExec(p => ({ ...p, sqoff: e.target.value }))} /><span className="hint">{exec.daysBeforeExpiryExit === '' ? 'Daily time to force-close open legs' : `Time of the exit on the day ${exec.daysBeforeExpiryExit} day(s) before expiry`}</span>
+              <div className="sb-field"><label>Square Off Time</label><input type="time" value={exec.sqoff} onChange={e => setExec(p => ({ ...p, sqoff: e.target.value }))} /><span className="hint">{intraday ? `Intraday (MIS): all legs close today at this time (latest ${INTRADAY_CUTOFF} IST)` : exec.daysBeforeExpiryExit === '' ? 'Daily time to force-close open legs' : `Time of the exit on the day ${exec.daysBeforeExpiryExit} day(s) before expiry`}</span>
                 {(() => {
                   const entryTime = (entry.find(c => c.type === 'time' && c.value) || {}).value;
-                  if (exec.daysBeforeExpiryExit === '' && entryTime && exec.sqoff && exec.sqoff <= entryTime) {
+                  if (intraday && exec.sqoff && exec.sqoff > INTRADAY_CUTOFF) {
+                    return <span className="hint" style={{ color: '#f59e0b', fontWeight: 700 }}>⚠ Intraday square-off is capped at {INTRADAY_CUTOFF} IST (market close).</span>;
+                  }
+                  if (intraday && entryTime && exec.sqoff && exec.sqoff <= entryTime) {
+                    return <span className="hint" style={{ color: 'var(--red)', fontWeight: 700 }}>⚠ Square-off ({exec.sqoff}) is at/before entry ({entryTime}). Intraday positions cannot be carried overnight, so no entry will be taken. Set a later square-off or switch to Overnight (NRML).</span>;
+                  }
+                  if (!intraday && exec.daysBeforeExpiryExit === '' && entryTime && exec.sqoff && exec.sqoff <= entryTime) {
                     return <span className="hint" style={{ color: 'var(--red)', fontWeight: 700 }}>⚠ Square-off ({exec.sqoff}) is at/before entry ({entryTime}) — the position would be held to the NEXT day's {exec.sqoff}. Set a later square-off for same-day exit.</span>;
                   }
                   return null;
                 })()}
               </div>
-              <div className="sb-field"><label>Days Before Expiry to Exit</label><input type="number" value={exec.daysBeforeExpiryExit} onChange={e => setExec(p => ({ ...p, daysBeforeExpiryExit: e.target.value }))} placeholder="blank = exit daily at square-off" /><span className="hint">Hold until this many days before expiry, exit at the square-off time. 0 = expiry day. Blank = square off every day.</span></div>
+              <div className="sb-field"><label>Days Before Expiry to Exit</label><input type="number" value={intraday ? '' : exec.daysBeforeExpiryExit} disabled={intraday} onChange={e => setExec(p => ({ ...p, daysBeforeExpiryExit: e.target.value }))} placeholder={intraday ? 'n/a for Intraday (same-day exit)' : 'blank = exit daily at square-off'} /><span className="hint">{intraday ? 'Intraday (MIS) always exits the same day. Switch to Overnight (NRML) to hold until N days before expiry.' : 'Hold until this many days before expiry, exit at the square-off time. 0 = expiry day. Blank = square off every day.'}</span></div>
             </div>
           </div>
         </div>
@@ -329,7 +339,12 @@ export default function StrategyBuilder() {
           <div className="sb-card">
             <div className="sb-card-title">⚙️ Execution</div>
             <div className="sb-field"><label>Order Type</label><select value={exec.orderType} onChange={e => setExec(p => ({ ...p, orderType: e.target.value }))}><option value="market">Market</option><option value="limit">Limit</option></select></div>
-            <div className="sb-field"><label>Product Type</label><select value={exec.product} onChange={e => setExec(p => ({ ...p, product: e.target.value }))}><option value="intraday">Intraday (MIS)</option><option value="overnight">Overnight (NRML)</option></select></div>
+            {isCrypto
+              ? <div className="sb-field"><label>Product Type</label><select disabled value="na"><option value="na">N/A on Delta (crypto)</option></select><span className="hint">Delta options have no Intraday/NRML product. Exit timing follows the square-off settings.</span></div>
+              : <div className="sb-field"><label>Product Type</label><select value={exec.product} onChange={e => setExec(p => ({ ...p, product: e.target.value }))}><option value="intraday">Intraday (MIS)</option><option value="overnight">Overnight (NRML)</option></select>
+                  <span className="hint">{intraday
+                    ? `Orders placed as MIS. Every position is squared off the same day at ${exec.sqoff && exec.sqoff < INTRADAY_CUTOFF ? exec.sqoff : INTRADAY_CUTOFF} IST; no new entries after that.`
+                    : 'Orders placed as NRML (carry-forward). Positions can be held overnight until the square-off / days-before-expiry exit.'}</span></div>}
             <div className="sb-field"><label>Lots per Leg</label><input type="number" value={exec.lots} onChange={e => setExec(p => ({ ...p, lots: +e.target.value }))} min={1} /></div>
           </div>
 
@@ -347,6 +362,8 @@ export default function StrategyBuilder() {
             <div className="sb-card-title">📊 Strategy Summary</div>
             {[['Type', legs.every(l => l.side === 'sell') ? 'Credit' : legs.every(l => l.side === 'buy') ? 'Debit' : 'Mixed'],
               ['Underlying', asset], ['Legs', legs.length],
+              ['Product', isCrypto ? 'N/A (Delta)' : intraday ? 'Intraday (MIS)' : 'Overnight (NRML)'],
+              ['Square-off', intraday ? `Same day ${exec.sqoff && exec.sqoff < INTRADAY_CUTOFF ? exec.sqoff : INTRADAY_CUTOFF}` : exec.daysBeforeExpiryExit === '' ? `Daily ${exec.sqoff}` : `${exec.daysBeforeExpiryExit}d before expiry @ ${exec.sqoff}`],
               ['Expiry', expiry + (resolvedExpiry ? ` (${resolvedExpiry})` : '')],
               ['Start Days', (exec.days || []).length ? exec.days.map(d => DAY_LABELS[d]).join(', ') : 'Every day'],
               ['Days to Expiry (entry)', exec.daysBeforeExpiryEntry === '' ? 'Any' : `Exactly ${exec.daysBeforeExpiryEntry}${+exec.daysBeforeExpiryEntry === 0 ? ' (expiry day)' : ''}`],

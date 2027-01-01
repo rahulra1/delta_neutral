@@ -71,6 +71,14 @@ class BuilderScheduler:
         self.exit_hour, self.exit_minute = _parse_hhmm(execu.get('square_off', '15:15'), 15, 15)
         self.days_before_entry = self._opt_int(execu.get('days_before_expiry_entry'))
         self.days_before_exit = self._opt_int(execu.get('days_before_expiry_exit'))
+        # Product type (NSE/BSE via Groww only; Delta has no product concept).
+        # Intraday (MIS) must be squared off the same day: cap the square-off at the
+        # MIS cutoff and ignore "days before expiry to exit".
+        from strategy.groww_exec import broker_product, intraday_squareoff
+        self.product = 'NRML' if self._is_crypto(asset) else broker_product(execu)
+        if self.intraday:
+            self.exit_hour, self.exit_minute = intraday_squareoff(self.exit_hour, self.exit_minute)
+            self.days_before_exit = None
 
         # Entry time from the first time-based entry condition, else 09:20.
         entry_time = '09:20'
@@ -120,6 +128,10 @@ class BuilderScheduler:
     def _groww(self):
         return self._broker == 'groww'
 
+    @property
+    def intraday(self):
+        return self.product == 'MIS'
+
     def _mark(self, leg):
         """Current mark for a leg (Groww LTP or Delta price); falls back to entry."""
         try:
@@ -164,7 +176,14 @@ class BuilderScheduler:
         self._print(f"[Builder Sched] {self.asset} | {len(self.legs_cfg)} legs | "
                     f"expiry={self.expiry_key} | days={days_str} | "
                     f"entry {self.entry_hour}:{self.entry_minute:02d} / "
-                    f"exit {self.exit_hour}:{self.exit_minute:02d} IST | broker={self._broker or '(default)'}")
+                    f"exit {self.exit_hour}:{self.exit_minute:02d} IST | broker={self._broker or '(default)'}"
+                    f"{'' if self._is_crypto(self.asset) else ' | product=' + self.product}")
+        if self.intraday:
+            self._print(f"[Builder Sched] Intraday (MIS): every position is squared off the same day at "
+                        f"{self.exit_hour}:{self.exit_minute:02d} IST; no entries after that time")
+            if (self.entry_hour, self.entry_minute) >= (self.exit_hour, self.exit_minute):
+                self._print(f"[Builder Sched] ⚠ Entry {self.entry_hour}:{self.entry_minute:02d} is at/after the "
+                            f"intraday square-off; no entries will be taken. Use Overnight (NRML) or an earlier entry.")
         if self.days_before_entry is not None:
             self._print(f"[Builder Sched] Enter only when exactly {self.days_before_entry} "
                         f"{'calendar' if self._is_crypto(self.asset) else 'trading'} day(s) to expiry"
@@ -294,7 +313,11 @@ class BuilderScheduler:
                             f"{self.days_before_entry}) — not entering today")
                 return
 
-        chain, spot, _ = get_option_chain_full(expiry, self.asset)
+        # Delta: get_option_chain_full(expiry, asset); Groww: get_groww_chain(symbol, expiry).
+        if self._groww:
+            chain, spot, _ = get_option_chain_full(self.asset, expiry)
+        else:
+            chain, spot, _ = get_option_chain_full(expiry, self.asset)
         if not chain or not spot:
             self._print("[Builder Sched] Chain fetch failed — skipping")
             return
@@ -303,8 +326,15 @@ class BuilderScheduler:
         placed = []
         if self._groww:
             from strategy import groww_exec
+            if self.intraday:
+                now = datetime.now(IST)
+                if (now.hour, now.minute) >= (self.exit_hour, self.exit_minute):
+                    self._print(f"[Builder Sched] Intraday (MIS): past square-off "
+                                f"{self.exit_hour}:{self.exit_minute:02d} — not entering today")
+                    return
             placed, results, err = groww_exec.place_legs(
-                self.legs_cfg, chain, spot, self.asset, self.lots_per_leg, log=self._print)
+                self.legs_cfg, chain, spot, self.asset, self.lots_per_leg, log=self._print,
+                product=self.product)
             if err:
                 self._print(f"[Builder Sched] {err}")
                 return
@@ -316,7 +346,9 @@ class BuilderScheduler:
                     self.total_entries += 1
                     with self._open_lock:
                         self._open_positions.append({'entry_id': self.total_entries,
-                                                     'expiry': expiry, 'legs': placed})
+                                                     'expiry': expiry, 'legs': placed,
+                                                     'product': self.product,
+                                                     'opened_on': datetime.now(IST).date().isoformat()})
                     self._track_legs(placed)
                 self._running = False
                 self._persist_state()
@@ -354,7 +386,8 @@ class BuilderScheduler:
         self.total_entries += 1
         entry_id = self.total_entries
         pos = {'entry_id': entry_id, 'expiry': expiry, 'legs': placed,
-               'max_profit': max_profit, 'max_loss': max_loss, 'realized_pnl': 0.0}
+               'max_profit': max_profit, 'max_loss': max_loss, 'realized_pnl': 0.0,
+               'product': self.product, 'opened_on': datetime.now(IST).date().isoformat()}
         with self._open_lock:
             self._open_positions.append(pos)
         self._print(f"[Builder Sched] Entry #{entry_id}: {len(placed)} legs @ {expiry}")
@@ -624,6 +657,16 @@ class BuilderScheduler:
         self.total_entries = int(details.get('total_entries', 0) or 0)
         self.trade_log = details.get('trade_log', []) or []
         restored = details.get('open_positions') or []
+        today = datetime.now(IST).date().isoformat()
+        stale = [p for p in restored if p.get('product') == 'MIS'
+                 and (p.get('opened_on') or today) < today]
+        if stale:
+            # Intraday positions from an earlier session were auto-squared by the broker.
+            # Do not re-arm them: a closing order now would open a fresh position.
+            self._print(f"[Builder Sched] ⚠ Dropping {len(stale)} intraday (MIS) position(s) from a "
+                        f"previous session (broker auto square-off). Their P&L is not booked; "
+                        f"check Groww.")
+            restored = [p for p in restored if p not in stale]
         with self._open_lock:
             self._open_positions = [dict(p) for p in restored]
         # Re-arm monitors/watchers for each restored open position.
